@@ -126,8 +126,20 @@ fn own_addendum_facts(
             }
         }
         let mut seen_heading = false;
-        let mut offset = 0;
-        for line in block.text.split_inclusive('\n') {
+        // Whether a heading starts at each line, behind the blank lines in front of it: one
+        // pass from the end, so a run of blank lines is not skipped again from each line (r25).
+        let lines: Vec<&str> = block.text.split_inclusive('\n').collect();
+        let mut heading_ahead = vec![false; lines.len()];
+        let mut ahead = false;
+        let mut end = block.text.len();
+        for (index, line) in lines.iter().enumerate().rev() {
+            end -= line.len();
+            if !line.trim().is_empty() {
+                ahead = heading_line(&block.text[end..]).is_some();
+            }
+            heading_ahead[index] = ahead;
+        }
+        for (index, line) in lines.iter().enumerate() {
             let line_body = line.trim_end_matches(['\r', '\n']);
             let used = heading_rest(line_body).is_some();
             if !seen_heading && !used && !line.trim().is_empty() {
@@ -136,7 +148,7 @@ fn own_addendum_facts(
             if used {
                 seen_heading = true;
             }
-            if heading_line(&block.text[offset..]).is_some() && !used {
+            if heading_ahead[index] && !used {
                 fail("inline-heading");
             }
             for found in INLINE.captures_iter(line_body) {
@@ -160,7 +172,6 @@ fn own_addendum_facts(
             if HANJA_SPACED.is_match(line) {
                 hidden_unhandled.push(line_body.to_owned());
             }
-            offset += line.len();
         }
         for section in split {
             let (dates, numbers) = label_facts(&section.label, publication);
