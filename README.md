@@ -133,7 +133,7 @@ consumer CLI의 날짜 조회(`--date`와 `--date-index`)는 index의 날짜를 
 둘째는 파서가 XML 시행일자 없이 정한 판본의 교차 확인입니다. 교차 확인 항목은 판단 때의 결과(`cross_check_at_judgment`)도 가져야 하며, 날짜를 주지 않습니다.
 교차 확인 결과가 불일치(`disagree`)인 사본이 있으면 그 판본에서 파서가 날짜를 정한(`confirmed`, `estimated`) 사본은 모두 미해결이 됩니다(공포일이 없으면 undated).
 컴파일러는 판단과 교차 확인의 근거를 index의 `date_evidence` 아래 `llm_judgment`(LLM 날짜를 고른 판단), `llm_not_applied`(판단을 쓰지 않은 사유), `llm_cross_check`(교차 확인 결과) 키로 남깁니다.
-세 키는 `git-writer/src/date_index.rs`의 `resolve_rules_with`(`llm_judgment`, `llm_not_applied`), `check_llm_next_revisions`(`llm_not_applied`), `check_llm_cross`(`llm_cross_check`)가 넣습니다. 어느 판본에 어느 키가 남는지는 이 함수들과 그 뒤의 처리가 정합니다.
+세 키는 `git-writer/src/date_index.rs`의 `resolve_rules_with`(`llm_judgment`, `llm_not_applied`), `check_llm_next_revisions`(`llm_not_applied`), `check_llm_cross`(`llm_cross_check`)가 넣습니다. 자기 부칙 누락 규칙(규칙 1)을 적용한 판본에는 `git-writer/src/own_addendum.rs`의 `apply_own_addendum`이 `llm_not_applied`를 넣습니다. 어느 판본에 어느 키가 남는지는 이 함수들과 그 뒤의 처리가 정합니다.
 원장을 준 빌드가 manifest에 date_index를 쓰면 그 `schema_version`은 2이고, `date_index.llm_ledger`에 원장의 상대 경로(`ledger/<dataset>.json`), SHA-256, policy, 보호 목록 SHA-256, 쓸 수 있는 판단 수(`usable_judgments`)와 교차 확인 수(`usable_cross_checks`)가 들어갑니다.
 원장을 주지 않으면 원장을 읽지 않고 date_index의 `schema_version`은 1입니다.
 판단 정책, 원장을 만드는 명령과 결정 근거는 [LLM 시행일 판단 정책](docs/llm-date-judgment.md)에 있습니다.
