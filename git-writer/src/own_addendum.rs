@@ -7,6 +7,8 @@
 // This file is included into `date_index.rs`.
 
 const OWN_ADDENDUM_DECISION: &str = "user-c2-own-addendum-missing-20day-20261118";
+/// The revisions that the decision names. They are exempt only from label-not-before-previous.
+const OWN_ADDENDUM_NAMED: [&str; 2] = ["804764", "804765"];
 
 fn own_addendum_applied(occurrence: &Occurrence) -> bool {
     occurrence
@@ -126,8 +128,9 @@ fn own_addendum_facts(
             }
         }
         let mut seen_heading = false;
-        // Whether a heading starts at each line, behind the blank lines in front of it: one
-        // pass from the end, so a run of blank lines is not skipped again from each line (r25).
+        // One pass from the end records for each line whether heading_line finds a heading from
+        // that line. A blank line gets the value of the next line that is not blank, so the scan
+        // does not skip a run of blank lines again from each line (test r25).
         let lines: Vec<&str> = block.text.split_inclusive('\n').collect();
         let mut heading_ahead = vec![false; lines.len()];
         let mut ahead = false;
@@ -148,7 +151,9 @@ fn own_addendum_facts(
             if used {
                 seen_heading = true;
             }
-            if heading_ahead[index] && !used {
+            // A blank line passes the heading below it to the next line that is not blank,
+            // which judges whether split_sections uses that heading (v6 condition 9).
+            if heading_ahead[index] && !used && !line.trim().is_empty() {
                 fail("inline-heading");
             }
             for found in INLINE.captures_iter(line_body) {
@@ -331,7 +336,7 @@ fn own_addendum_facts(
         "reasons":reasons,"sections":sections,"first_unlabeled":unlabeled.first() == Some(&0),
         "section_count":sections.len(),"labeled_count":labeled.len(),"meta":meta,
         "outside_detections":outside_detections,"hidden_unhandled":hidden_unhandled,
-        "same_meta_number":same_meta_number})
+        "same_meta_number":same_meta_number,"own_number":number})
 }
 
 impl DatePlan {
@@ -442,6 +447,12 @@ impl DatePlan {
             if facts["candidate"] != true {
                 continue;
             }
+            // The own promulgation number, read while the source XML was still kept. The plan
+            // drops the XML before this step unless `keep_xml`; the number is no evidence field.
+            let own_number = facts
+                .as_object_mut()
+                .and_then(|map| map.remove("own_number"))
+                .and_then(|value| value.as_u64());
             let item = &self.sources[source];
             let publication = compact_date(&item.promulgation);
             let previous = occurrence.promulgation_date.as_ref().and_then(|own| {
@@ -486,7 +497,7 @@ impl DatePlan {
                         .is_some_and(|own| dates.iter().all(|date| *date < own.as_str()))
                     && numbers
                         .iter()
-                        .all(|number| Some(*number) != promulgation_number(&item.xml));
+                        .all(|number| Some(*number) != own_number);
                 if !e1 && !e3 {
                     reasons.insert("label-not-before-previous".to_owned());
                 }
@@ -502,7 +513,7 @@ impl DatePlan {
                     "previous_revision":previous.map(|(_, revision)|revision),"previous_promulgation":previous.map(|(date,_)|date),
                     "gaps":gaps,"dates":dates,"numbers":numbers}));
             }
-            let named = matches!(item.revision.as_str(), "804764" | "804765");
+            let named = OWN_ADDENDUM_NAMED.contains(&item.revision.as_str());
             if named {
                 reasons.remove("label-not-before-previous");
                 if reasons.iter().any(|code| {
@@ -663,6 +674,17 @@ mod own_addendum_tests {
             "ordinances",
             || Ok(sources.to_vec().into_iter().map(Ok)),
             true,
+            None,
+        )
+        .unwrap()
+    }
+
+    /// As `checked`, with the source XML dropped as in the operating build (`keep_xml` false).
+    fn checked_without_xml(sources: &[SourceRevision]) -> DatePlan {
+        DatePlan::from_sources_replay_checked(
+            "ordinances",
+            || Ok(sources.to_vec().into_iter().map(Ok)),
+            false,
             None,
         )
         .unwrap()
@@ -1200,26 +1222,139 @@ mod own_addendum_tests {
     #[test]
     fn t11_a_label_with_more_values() {
         // A second number equal to the own number: no E3, and no E1 after the previous revision.
+        // The operating build drops the source XML before rule 1; the own number must still count.
         let labels = ["", "'95. 9. 11", "개정 2005. 3. 2 규칙 제7호, 제200호"];
-        let plan = checked(&[previous(), cumulative("200", PUBLICATION, &labels)]);
-        assert!(!applied(&plan, "200"));
-        let found = reasons(&plan, "200");
-        assert!(
-            found.iter().any(|item| item == "label-not-before-previous"),
-            "{found:?}"
-        );
-        assert!(
-            !found.iter().any(|item| item == "label-e3-only"),
-            "{found:?}"
-        );
+        let sources = [previous(), cumulative("200", PUBLICATION, &labels)];
+        for plan in [checked(&sources), checked_without_xml(&sources)] {
+            assert!(!applied(&plan, "200"));
+            let found = reasons(&plan, "200");
+            assert!(
+                found.iter().any(|item| item == "label-not-before-previous"),
+                "{found:?}"
+            );
+            assert!(
+                !found.iter().any(|item| item == "label-e3-only"),
+                "{found:?}"
+            );
+        }
     }
 
     #[test]
     fn t11_a_copy_conflict() {
         let mut source = cumulative("200", PUBLICATION, &LABELS);
         source.copy_conflict = Some("the copies differ".to_owned());
-        let plan = checked(&[previous(), source]);
+        condition_b(&[previous(), source], "200", "copy-conflict");
+    }
+
+    #[test]
+    fn t11_a_heading_of_two_lines() {
+        // "부" and "칙" on two lines: split_sections does not start a section there.
+        let text = format!(
+            "{}부\n칙 ('99. 1. 1) 이 규칙은 공포한 날부터 시행한다.\n",
+            sections(&LABELS)
+        );
+        condition_b(
+            &[
+                previous(),
+                rule(
+                    "200",
+                    PUBLICATION,
+                    "99991231",
+                    &addendum(PUBLICATION, "200", &text),
+                ),
+            ],
+            "200",
+            "inline-heading",
+        );
+    }
+
+    #[test]
+    fn t9_blank_lines_before_a_used_heading_are_no_hidden_heading() {
+        // Blank lines, a line of spaces, and CRLF blank lines before clean headings.
+        let text = sections(&LABELS).replace("\n부 칙", "\n\n \r\n\t\n부 칙");
+        let sources = [
+            previous(),
+            rule(
+                "200",
+                PUBLICATION,
+                "99991231",
+                &addendum(PUBLICATION, "200", &text),
+            ),
+        ];
+        let plan = checked(&sources);
+        assert!(reasons(&plan, "200").is_empty(), "{:?}", reasons(&plan, "200"));
+        let found = found(&plan, "200");
+        assert_eq!(
+            (found.status.as_str(), found.enforcement_date.as_deref()),
+            ("confirmed", Some(RULE1))
+        );
+    }
+
+    #[test]
+    fn t11_blank_lines_before_a_heading_with_a_colon() {
+        let text = format!(
+            "{}\n\n부칙: 이 규칙은 공포한 날부터 시행한다.\n",
+            sections(&LABELS)
+        );
+        condition_b(
+            &[
+                previous(),
+                rule(
+                    "200",
+                    PUBLICATION,
+                    "99991231",
+                    &addendum(PUBLICATION, "200", &text),
+                ),
+            ],
+            "200",
+            "inline-heading",
+        );
+    }
+
+    #[test]
+    fn t11_a_heading_with_a_colon() {
+        let text = format!(
+            "{}부칙: 이 규칙은 공포한 날부터 시행한다.\n",
+            sections(&LABELS)
+        );
+        condition_b(
+            &[
+                previous(),
+                rule(
+                    "200",
+                    PUBLICATION,
+                    "99991231",
+                    &addendum(PUBLICATION, "200", &text),
+                ),
+            ],
+            "200",
+            "inline-heading",
+        );
+    }
+
+    #[test]
+    fn t11_a_unit_date_of_the_publication_date() {
+        let parts = units(&[(PUBLICATION, &sections(&LABELS))]);
+        condition_b(
+            &[previous(), rule("200", PUBLICATION, "99991231", &parts)],
+            "200",
+            "addendum-date-matches",
+        );
+    }
+
+    #[test]
+    fn t11_a_unit_label_of_the_publication_date_makes_no_candidate() {
+        // A unit without a heading whose label is the publication date is evidence of the own addendum.
+        let parts = units(&[
+            ("19950911", &sections(&LABELS)),
+            (PUBLICATION, "이 규칙은 공포한 날부터 시행한다."),
+        ]);
+        let plan = checked(&[previous(), rule("200", PUBLICATION, "99991231", &parts)]);
         assert!(!applied(&plan, "200"));
+        assert_eq!(
+            found(&plan, "200").own_addendum.as_ref().unwrap()["candidate"],
+            false
+        );
     }
 
     #[test]
