@@ -183,10 +183,9 @@ fn run(cli: Cli) -> Result<()> {
             .as_deref()
             .map(|ops| LlmLedger::read(ops, "ordinances"))
             .transpose()?;
-        let mut dates = DatePlan::from_sources_with(
+        let mut dates = DatePlan::from_sources_replay_checked(
             "ordinances",
-            true,
-            date_sources(&cli.cache_dir, cli.limit)?,
+            || date_sources(&cli.cache_dir, cli.limit),
             false,
             ledger.as_ref(),
         )?;

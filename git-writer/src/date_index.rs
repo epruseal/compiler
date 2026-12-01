@@ -88,7 +88,12 @@ pub struct Occurrence {
     /// What the gate needs; it is no part of the index.
     #[serde(skip)]
     gate: GateMark,
+    /// The rule 1 facts of an ordinance source (compiler#9); they are no part of the index.
+    #[serde(skip)]
+    own_addendum: Option<Value>,
 }
+
+include!("own_addendum.rs");
 
 /// A distinct XML copy with all its occurrences.
 #[derive(Clone, Serialize)]
@@ -258,7 +263,7 @@ fn epoch(date: &str) -> Result<i64> {
 }
 
 /// One addendum with its source publication label.
-#[derive(Default)]
+#[derive(Default, Clone)]
 struct Addendum {
     label: String,
     text: String,
@@ -380,9 +385,28 @@ fn date_text_with(xml: &[u8], collect: bool) -> Result<DateText> {
                     current = Some(Addendum::default());
                     source_view.begin_addendum(element_sequence);
                 }
+                if name == "부칙내용" && stack.last().is_some_and(|part| part == "부칙") {
+                    let parent = element_ids.iter().rev().nth(1).copied().unwrap_or(0);
+                    // The marker text is part of the recorded rule 1 evidence (field `meta`).
+                    found.addendum_meta.push((
+                        "c9-content-sibling".to_owned(),
+                        format!("부칙:{parent}"),
+                        String::new(),
+                    ));
+                }
                 if name == "부칙내용" && current.is_none() {
                     current = Some(Addendum::default());
                     source_view.begin_addendum(element_sequence);
+                }
+                if matches!(name.as_str(), "부칙공포일자" | "부칙공포번호")
+                    && stack.iter().any(|part| part == "부칙")
+                {
+                    let parent = element_ids.iter().rev().nth(1).copied().unwrap_or(0);
+                    found.addendum_meta.push((
+                        name.clone(),
+                        format!("{}:{parent}", stack.last().cloned().unwrap_or_default()),
+                        String::new(),
+                    ));
                 }
                 stack.push(name);
             }
@@ -753,6 +777,7 @@ impl SourceView {
 struct DateText {
     source_view: Option<SourceView>,
     addenda: Vec<Addendum>,
+    addendum_meta: Vec<(String, String, String)>,
     body: String,
     amendment: String,
     /// The text of paragraphs, items and subitems.
@@ -781,6 +806,12 @@ fn collect_date_text(
     found: &mut DateText,
 ) -> bool {
     let last = stack.last().map(String::as_str);
+    if matches!(last, Some("부칙공포일자" | "부칙공포번호"))
+        && stack.iter().any(|part| part == "부칙")
+        && let Some(meta) = found.addendum_meta.last_mut()
+    {
+        meta.2.push_str(text);
+    }
     let line_fed = |field: &mut String| {
         field.push_str(text);
         field.push('\n');
@@ -6183,6 +6214,7 @@ fn resolve_rules_with(
     let DateText {
         source_view,
         mut addenda,
+        addendum_meta,
         body,
         amendment: amendment_text,
         outside,
@@ -6317,6 +6349,7 @@ fn resolve_rules_with(
             }
         }
     }
+    let original_addenda = addenda.clone();
     let chosen = selection.is_some() || llm_selection.is_some();
     let consumed: Vec<SourceRange> = match (&selection, &llm_selection) {
         (Some(selection), _) => selection.spans.clone(),
@@ -7006,6 +7039,30 @@ fn resolve_rules_with(
         promulgation_rank: None,
         enforcement_rank: None,
         undated_semantics,
+        own_addendum: if dataset == "ordinances"
+            && approvals
+            && compact_date(&source.enforcement).is_none()
+        {
+            Some(own_addendum_facts(
+                source,
+                publication,
+                &original_addenda,
+                &addendum_meta,
+                [
+                    (&body, &body_raw, &collected.body),
+                    (&outside, &outside_raw, &collected.outside),
+                    (&declaration, &declaration_raw, &collected.declaration),
+                    (&amendment_text, &amendment_raw, &collected.amendment),
+                ],
+                collected,
+                &consumed,
+                chosen,
+                extraction_used,
+                !provenance.is_empty(),
+            ))
+        } else {
+            None
+        },
         gate: GateMark {
             text_derived,
             by_default,
@@ -7054,6 +7111,7 @@ impl DatePlan {
             true,
             true,
             llm,
+            &BTreeSet::new(),
         )
     }
 
@@ -7078,6 +7136,26 @@ impl DatePlan {
         keep_xml: bool,
         llm: Option<&crate::llm_ledger::LlmLedger>,
     ) -> Result<Self> {
+        Self::from_sources_excluding(
+            dataset,
+            enforcement,
+            sources,
+            keep_xml,
+            llm,
+            &BTreeSet::new(),
+        )
+    }
+
+    /// `from_sources_with` that keeps the former result for each rule 1 revision in `excluded`
+    /// (pairs of identity and revision). `replay_violations` gives the pairs to exclude.
+    pub fn from_sources_excluding(
+        dataset: &str,
+        enforcement: bool,
+        sources: impl IntoIterator<Item = Result<SourceRevision>>,
+        keep_xml: bool,
+        llm: Option<&crate::llm_ledger::LlmLedger>,
+        excluded: &BTreeSet<(String, String)>,
+    ) -> Result<Self> {
         Self::assemble(
             dataset,
             enforcement,
@@ -7089,7 +7167,36 @@ impl DatePlan {
             keep_xml,
             true,
             llm,
+            excluded,
         )
+    }
+
+    /// Builds the enforcement plan and keeps the former result for each rule 1 revision whose
+    /// replay order breaks against an adjacent revision (user-c9-u1-recommended-20261201 Q6, Q12).
+    ///
+    /// A violation adds the revision to the excluded set and the whole plan is built again from
+    /// `sources`, after the former plan is dropped. The excluded set only grows inside the rule 1
+    /// revisions, so the loop ends.
+    pub fn from_sources_replay_checked<I>(
+        dataset: &str,
+        mut sources: impl FnMut() -> Result<I>,
+        keep_xml: bool,
+        llm: Option<&crate::llm_ledger::LlmLedger>,
+    ) -> Result<Self>
+    where
+        I: IntoIterator<Item = Result<SourceRevision>>,
+    {
+        let mut excluded = BTreeSet::new();
+        loop {
+            let plan =
+                Self::from_sources_excluding(dataset, true, sources()?, keep_xml, llm, &excluded)?;
+            let violations = plan.replay_violations();
+            if violations.is_empty() {
+                return Ok(plan);
+            }
+            drop(plan);
+            excluded.extend(violations.into_keys());
+        }
     }
 
     /// Builds the plan from sources that were resolved and rendered as they were read.
@@ -7102,7 +7209,15 @@ impl DatePlan {
         enforcement: bool,
         items: impl IntoIterator<Item = Result<(SourceRevision, Prepared)>>,
     ) -> Result<Self> {
-        Self::assemble(dataset, enforcement, items, false, true, None)
+        Self::assemble(
+            dataset,
+            enforcement,
+            items,
+            false,
+            true,
+            None,
+            &BTreeSet::new(),
+        )
     }
 
     /// Builds the plan from sources paired with their resolved occurrence.
@@ -7113,6 +7228,7 @@ impl DatePlan {
         keep_xml: bool,
         keep_markdown: bool,
         llm: Option<&crate::llm_ledger::LlmLedger>,
+        excluded: &BTreeSet<(String, String)>,
     ) -> Result<Self> {
         let mut plan = Self {
             dataset: dataset.to_owned(),
@@ -7191,6 +7307,7 @@ impl DatePlan {
             plan.sources.push(source);
         }
         plan.defer_late_label_dates();
+        plan.apply_own_addendum(excluded);
         if plan.llm.is_some() {
             plan.check_llm_next_revisions();
         }
@@ -7359,7 +7476,10 @@ impl DatePlan {
         for source in 0..self.sources.len() {
             let occurrence = self.occurrence(source);
             let judgment = &occurrence.date_evidence["llm_judgment"];
-            if occurrence.status != "confirmed" || judgment.is_null() {
+            if own_addendum_applied(occurrence)
+                || occurrence.status != "confirmed"
+                || judgment.is_null()
+            {
                 continue;
             }
             let Some(own) = key(self, source) else {
@@ -7435,7 +7555,8 @@ impl DatePlan {
         for revision in &mut self.revisions {
             let mut changed = false;
             for occurrence in &mut revision.occurrences {
-                if occurrence.status == "confirmed"
+                if !own_addendum_applied(occurrence)
+                    && occurrence.status == "confirmed"
                     && !occurrence.date_evidence["llm_judgment"].is_null()
                 {
                     occurrence.status = "llm".to_owned();
@@ -7491,6 +7612,9 @@ impl DatePlan {
         // The entry fields of each copy, which a copy-withheld row keeps at the top level (5).
         let mut commons: Vec<Option<Value>> = vec![None; self.revisions.len()];
         for (index, revision) in self.revisions.iter().enumerate() {
+            if revision.occurrences.iter().any(own_addendum_applied) {
+                continue;
+            }
             let Some(entry) =
                 ledger.find_cross(&revision.identity, &revision.revision, &revision.copy_id)
             else {
