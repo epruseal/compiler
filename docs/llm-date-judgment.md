@@ -33,6 +33,8 @@
 
 자기 부칙이 원천에 없는 누적 부칙 판본(compiler 이슈 9 규칙 1, [시행일 예외 문서](enforcement-date-exceptions.md)의 E-OWN-ADDENDUM)은 위 순서와 별개로 LLM 판단과 교차 확인을 적용하지 않는다. 계획 조립이 이 판본에 공포일 + 21일을 쓰고, 원장 항목이 있어도 LLM 날짜, LLM 다음 판본 확인, status `llm` 표시, 교차 확인을 모두 건너뛴다. 근거에는 `own_addendum_missing`과 `llm_not_applied`(`reason`: `own-addendum-missing`)가 남고, 대체한 종전 결과는 `replaced`에 남는다.
 
+일부만 지목하는 단서 판본(compiler 이슈 9 규칙 2, [시행일 예외 문서](enforcement-date-exceptions.md)의 E-PROVISO-MAIN-DATE)에서는 6번의 기계 검사 가운데 단서 계열 blocking(`quote-proviso`, `section-proviso`, `proviso-after-quote`, `llm-proviso`)을 거둔다. 거두려면 판단 날짜가 단서 앞의 주된 문장 날짜로 확인되고, 단서가 판본의 일부만 지목하고, 단서가 붙은 구역이 판본의 것으로 확인되어야 한다. 다른 blocking 사유는 그대로다. 거둔 판본에도 관문과 LLM 다음 판본 확인, 교차 확인이 종전대로 걸린다. 이 단계가 날짜를 거두면 계획은 그 판본에 규칙 2를 끄고 다시 조립하므로 그 판본의 결과는 규칙 2가 없을 때와 같다. 규칙 2로 파서가 새로 날짜를 낸 판본의 판단은 판단 당시 체인과 달라 `llm_not_applied`(`chain-changed`)로 적용하지 않는다.
+
 LLM은 기간을 계산하지 않는다. "공포 후 1개월이 경과한 날" 같은 상대기간과 부칙이 빈 판본의 기본 기간(21일, 6일)은 LLM 날짜가 되지 못한다.
 
 ## 기계 검사 계약
