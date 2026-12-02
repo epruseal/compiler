@@ -119,7 +119,7 @@ def copies(cache, number):
     for p in paths:
         if p.is_file():
             data = p.read_bytes()
-            m = re.search(('<' + id_tag + '>(.*?)</' + id_tag + '>').encode(), data)
+            m = re.search(('<' + id_tag + '>(.*?)</' + id_tag + '>').encode(), data.replace(b'\0', b''))
             out.append({'path': str(p.relative_to(cache)), 'identity': m.group(1).decode() if m else None,
                         'source_sha256': hashlib.sha256(data).hexdigest()})
     return dataset, out
