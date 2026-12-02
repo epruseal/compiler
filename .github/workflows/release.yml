@@ -3,14 +3,16 @@ name: Release
 on:
   push:
     branches: [main]
+    # The compilers embed */assets/README.md with include_bytes!, so a change
+    # there changes the binaries. Do not add those files to this list.
     paths-ignore:
       - "README.md"
       - "laws/README.md"
-      - "laws/assets/README.md"
       - "precedents/README.md"
-      - "precedents/assets/README.md"
-      - "admrules/assets/README.md"
-      - "ordinances/assets/README.md"
+      - "admrules/README.md"
+      - "ordinances/README.md"
+      - "docs/**"
+      - "tools/**"
 
 jobs:
   release:

@@ -31,7 +31,9 @@ compiler/
 | 행정규칙 | [`admrules/README.md`](admrules/README.md) | [`admrules/assets/README.md`](admrules/assets/README.md) |
 | 자치법규 | [`ordinances/README.md`](ordinances/README.md) | [`ordinances/assets/README.md`](ordinances/assets/README.md) |
 
-시행일 기준 이력의 사례와 결정은 [시행일 예외 문서](docs/enforcement-date-exceptions.md)에 기록합니다.
+시행일 기준 이력의 부칙 해석 규칙과 개별 사례는 [시행일 예외 기록](docs/enforcement-date-exceptions.md)에 기록합니다.
+그 기록의 사례와 이전 결과를 표로 정리한 날짜 기록은 [시행일 예외 사례와 이전 결과](docs/enforcement-date-exceptions-2.md)에 있습니다.
+LLM 시행일 판단에서 발견한 사례는 [LLM 시행일 판단 기록](docs/llm-date-judgment-findings.md)에 따로 있습니다.
 
 ## 빠른 시작
 

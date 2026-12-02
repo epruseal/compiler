@@ -1628,27 +1628,50 @@ mod tests {
 
     #[test]
     fn finish_supports_relative_output_paths() {
-        let temp = TempDir::new().unwrap();
-        let previous_dir = std::env::current_dir().unwrap();
-        std::env::set_current_dir(temp.path()).unwrap();
-
-        let result = (|| -> Result<()> {
-            let mut writer = BareRepoWriter::create(Path::new("output.git"))?;
+        // Tests that run in parallel share the process working directory.
+        // This test does not change it. A child process runs the test again
+        // from the temporary directory.
+        const CHILD: &str = "LEGALIZE_KR_TEST_RELATIVE_OUTPUT_CHILD";
+        if std::env::var_os(CHILD).is_some() {
+            let mut writer = BareRepoWriter::create(Path::new("output.git")).unwrap();
             let (blob_sha, compressed_blob) = precompute_blob(b"body");
-            writer.commit_law(
-                &RepoPathBuf::kr_file("테스트법", "법률.md"),
-                b"body",
-                blob_sha,
-                &compressed_blob,
-                "message",
-                GitTimestampKst::from_promulgation_date("20240101")?,
-            )?;
-            writer.finish()?;
-            Ok(())
-        })();
+            writer
+                .commit_law(
+                    &RepoPathBuf::kr_file("테스트법", "법률.md"),
+                    b"body",
+                    blob_sha,
+                    &compressed_blob,
+                    "message",
+                    GitTimestampKst::from_promulgation_date("20240101").unwrap(),
+                )
+                .unwrap();
+            writer.finish().unwrap();
+            return;
+        }
 
-        std::env::set_current_dir(previous_dir).unwrap();
-        result.unwrap();
+        let temp = TempDir::new().unwrap();
+        let child = Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "git_repo::tests::finish_supports_relative_output_paths",
+                "--test-threads=1",
+            ])
+            .env(CHILD, "1")
+            .current_dir(temp.path())
+            .output()
+            .unwrap();
+        assert!(
+            child.status.success(),
+            "child test failed:\n{}{}",
+            String::from_utf8_lossy(&child.stdout),
+            String::from_utf8_lossy(&child.stderr)
+        );
+        // The child must run this test and write its output repository.
+        assert!(
+            String::from_utf8_lossy(&child.stdout).contains("test result: ok. 1 passed"),
+            "child test did not run:\n{}",
+            String::from_utf8_lossy(&child.stdout)
+        );
 
         let output = output_repo(&temp);
         assert_eq!(
