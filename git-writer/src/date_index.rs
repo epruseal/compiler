@@ -94,6 +94,7 @@ pub struct Occurrence {
 }
 
 include!("own_addendum.rs");
+include!("proviso_main_date.rs");
 
 /// A distinct XML copy with all its occurrences.
 #[derive(Clone, Serialize)]
@@ -2733,10 +2734,36 @@ fn read_clauses_at(text: &str, after_heading: bool) -> Vec<(usize, Clause)> {
 
 /// Resolves one approved clause without inferring unknown legal conditions.
 fn clause_date(text: &str, publication: Option<Date>) -> Option<Date> {
+    let on = r2_on();
+    if on
+        && read_clauses(text, false)
+            .iter()
+            .any(|clause| clause.proviso)
+    {
+        let sections = split_sections(text, publication);
+        let before = match text.lines().position(|line| heading_rest(line).is_some()) {
+            Some(index) => text.lines().take(index).any(|line| !line.trim().is_empty()),
+            None => !text.trim().is_empty(),
+        };
+        let parts = sections.len() + usize::from(before);
+        if parts > 1 {
+            r2_note(R2Note {
+                site: "clause",
+                code: Some("clause-block-multi-section"),
+                ..R2Note::default()
+            });
+            return None;
+        }
+        let sentences: Vec<String> = r2_reader_provisos(text)
+            .into_iter()
+            .map(|(from, to)| text[from..to].to_owned())
+            .collect();
+        r2_note(r2_sentences_note("clause", sentences, None));
+    }
     let mut dates = Vec::new();
     for clause in read_clauses(text, false) {
         // A proviso right after the sentence changes its meaning, so no date is read.
-        if clause.proviso {
+        if clause.proviso && !on {
             return None;
         }
         dates.push(match clause.kind {
@@ -3222,6 +3249,8 @@ struct LlmSelection {
     evidence: Value,
     /// The reason of the occurrence.
     reason: String,
+    /// The proviso sentences when rule 2 dropped the proviso reasons and nothing else blocks.
+    rule2_timing: Option<Vec<String>>,
 }
 
 /// Removes white space and keeps, for each remaining character, its byte offset and length in
@@ -3399,6 +3428,19 @@ fn llm_approval(
             ))));
         }
     }
+    let r2_units: Vec<String> = if entry.field == "부칙" {
+        addenda
+            .iter()
+            .enumerate()
+            .filter(|(index, _)| {
+                view.addendum_elements.get(*index).is_some() && view.addenda.get(*index).is_some()
+            })
+            .map(|(_, block)| block.label.clone())
+            .collect()
+    } else {
+        vec![String::new(); fields.len()]
+    };
+    let r2_fields: Vec<(&str, String)> = fields.iter().map(|field| field.1).zip(r2_units).collect();
     let mut spans = Vec::new();
     let mut found = Vec::new();
     let mut blocking = Vec::new();
@@ -3485,6 +3527,147 @@ fn llm_approval(
     {
         blocking.push("llm-proviso".to_owned());
     }
+    // Rule 2 on the LLM path (design-u2 2 and R2): the proviso reasons are dropped when the
+    // proviso names a part, the main date is confirmed and every place is in the own section.
+    let mut rule2_codes: BTreeSet<&'static str> = BTreeSet::new();
+    let mut rule2_timing = None;
+    if r2_mode() >= R2Mode::Llm
+        && let Some(day) = publication
+    {
+        let had_family = blocking
+            .iter()
+            .any(|reason| R2_FAMILY.contains(&reason.as_str()));
+        if had_family || entry.proviso {
+            let evidence_exists = r2_label_evidence(addenda, body, publication);
+            let mut sentences: Vec<String> = Vec::new();
+            let mut places_ok = true;
+            let mut first_quote: Option<(&str, usize, usize)> = None;
+            for (text, unit) in &r2_fields {
+                let text: &str = text;
+                for (at, end) in quote_places(text, &entry.quote) {
+                    if first_quote.is_none() {
+                        first_quote = Some((text, at, end));
+                    }
+                    let (from, to) = sentence_section(text, at);
+                    let section = &text[from..to];
+                    let mut starts = Vec::new();
+                    for clause in CLAUSE.find_iter(section) {
+                        if starts_proviso(&section[clause.end()..]) {
+                            starts.push(from + clause.end());
+                        }
+                    }
+                    if starts_proviso(&text[end..]) && !starts.contains(&end) {
+                        starts.push(end);
+                    }
+                    if !starts.is_empty() || !had_family {
+                        places_ok &= r2_place_ok(source, text, at, unit, day, evidence_exists);
+                    }
+                    for start in starts {
+                        let (a, b) = r2_proviso_span(text, start);
+                        if r2_in_quotation(section, a.saturating_sub(from).min(section.len())) {
+                            rule2_codes.insert("proviso-in-quotation");
+                            continue;
+                        }
+                        sentences.push(text[a..b].to_owned());
+                    }
+                }
+            }
+            if entry.proviso {
+                let mut verified = false;
+                for (text, unit) in &r2_fields {
+                    let text: &str = text;
+                    for (a, b) in quote_places(text, &entry.proviso_quote) {
+                        let ok = r2_place_ok(source, text, a, unit, day, evidence_exists);
+                        let (from, _) = sentence_section(text, a);
+                        if r2_in_quotation(&text[from..], a - from) {
+                            rule2_codes.insert("proviso-in-quotation");
+                            continue;
+                        }
+                        if ok {
+                            verified = true;
+                            sentences.push(text[a..b].to_owned());
+                        }
+                        if had_family {
+                            places_ok &= ok;
+                        }
+                    }
+                }
+                if !verified {
+                    rule2_codes.insert("proviso-quote-unverified");
+                }
+            }
+            let mut timing = Vec::new();
+            r2_merge(&mut timing, &sentences);
+            if had_family && timing.is_empty() {
+                rule2_codes.insert("proviso-text-missing");
+            }
+            if !places_ok {
+                rule2_codes.insert("own-section-unconfirmed");
+            }
+            if timing.iter().any(|one| r2_cond3(one).is_some()) {
+                rule2_codes.insert("proviso-whole-or-no-part");
+            }
+            // Condition 5: the main sentence of the quote gives the judgment date.
+            let main_date = first_quote.is_some_and(|(text, at, end)| {
+                let quote = &text[at..end];
+                let first = (entry.proviso && !entry.proviso_quote.trim().is_empty())
+                    .then(|| {
+                        quote_places(quote, &entry.proviso_quote)
+                            .first()
+                            .map(|place| place.0)
+                    })
+                    .flatten()
+                    .or_else(|| r2_first_proviso_word(quote))
+                    .unwrap_or(quote.len());
+                let (from, to) = sentence_section(text, at);
+                let mut counted = Vec::new();
+                for (start, clause) in read_clauses_at(&text[from..to], false) {
+                    let place = from + start;
+                    if clause.unread || !(at..end).contains(&place) {
+                        continue;
+                    }
+                    let Some(found) = CLAUSE.find(&text[place..to]) else {
+                        continue;
+                    };
+                    if found.start() == 0 && place + found.end() <= at + first {
+                        counted.push(same_llm_date(
+                            &clause.kind,
+                            &entry.outcome,
+                            date,
+                            publication,
+                        ));
+                    }
+                }
+                if counted.is_empty() {
+                    first > 0 && r2_prefix_date(&quote[..first], date, publication)
+                } else {
+                    counted.iter().all(|same| *same)
+                }
+            });
+            if !main_date {
+                rule2_codes.insert("main-date-not-confirmed");
+            }
+            if rule2_codes.is_empty() {
+                // Another reason that remains keeps the former result and its reasons (Q13).
+                if blocking
+                    .iter()
+                    .all(|reason| R2_FAMILY.contains(&reason.as_str()))
+                {
+                    blocking.clear();
+                    rule2_timing = Some(timing);
+                } else {
+                    rule2_codes.insert("other-blocking-remains");
+                }
+            }
+            for code in rule2_codes {
+                r2_record(R2Note {
+                    site: "llm",
+                    code: Some(code),
+                    ..R2Note::default()
+                });
+            }
+        }
+    }
     blocking.sort();
     blocking.dedup();
     let evidence = json!({
@@ -3514,6 +3697,7 @@ fn llm_approval(
         blocking,
         evidence,
         reason: format!("{LLM_REASON}: {}: {}", entry.field, entry.quote),
+        rule2_timing,
     })))
 }
 
@@ -4407,6 +4591,19 @@ fn pre_decide(
                 ));
             }
         }
+        if in_body && group == 'A' && state == LabelState::Match {
+            let all: Vec<Clause> = sections.iter().flat_map(read_section_clauses).collect();
+            if !all.is_empty()
+                && all.iter().all(|clause| clause.kind == ClauseKind::Plain)
+                && all.iter().any(|clause| clause.proviso)
+            {
+                r2_note(R2Note {
+                    site: "P2",
+                    code: Some("proviso-labels-follow-text"),
+                    ..R2Note::default()
+                });
+            }
+        }
         return if in_body {
             unresolved(
                 "the target addendum section has no effective-date sentence",
@@ -4418,9 +4615,25 @@ fn pre_decide(
     }
     add_clause_ids(&mut evidence, &clauses);
     if clauses.iter().any(|clause| clause.proviso) {
-        evidence.insert("proviso_after_effective_sentence".to_owned(), json!(true));
-        add_id(&mut evidence, "user_decisions", PROVISO_SCOPE_DECISION);
-        return unresolved("a proviso follows the effective-date sentence", evidence);
+        if r2_on() {
+            let text = &sections[target].body;
+            let sentences: Vec<String> = r2_reader_provisos(text)
+                .into_iter()
+                .map(|(from, to)| text[from..to].to_owned())
+                .collect();
+            let ok = match state {
+                LabelState::Match | LabelState::OneSide => true,
+                LabelState::None => {
+                    r2_unlabeled_ok(source, r2_label_evidence(addenda, body, Some(publication)))
+                }
+                _ => false,
+            };
+            r2_note(r2_sentences_note("P2", sentences, Some(ok)));
+        } else {
+            evidence.insert("proviso_after_effective_sentence".to_owned(), json!(true));
+            add_id(&mut evidence, "user_decisions", PROVISO_SCOPE_DECISION);
+            return unresolved("a proviso follows the effective-date sentence", evidence);
+        }
     }
     let explicit: Vec<Date> = clauses
         .iter()
@@ -4631,27 +4844,51 @@ fn plain_promulgation_clause(body: &str, subject: &str) -> Option<Vec<String>> {
                 .map(move |tail| format!("이{subject}{particle}공포한날{tail}시행한다"))
         })
         .collect();
+    let on = r2_on();
+    let spans: Vec<(usize, usize)> = if on {
+        clause
+            .find_iter(body)
+            .filter(|found| starts_proviso(&body[found.end()..]))
+            .map(|found| r2_proviso_span(body, found.end()))
+            .collect()
+    } else {
+        Vec::new()
+    };
+    let inside = |at: usize| spans.iter().any(|(from, to)| *from <= at && at < *to);
     // A detected sentence this reader does not find keeps the section unread.
     let found_starts: Vec<usize> = clause.find_iter(body).map(|found| found.start()).collect();
     if detected_sentence_starts(body, true)
         .iter()
-        .any(|start| !found_starts.contains(start))
+        .any(|start| !found_starts.contains(start) && !inside(*start))
     {
         return None;
     }
     let mut count = 0;
     for found in clause.find_iter(body) {
+        if inside(found.start()) {
+            continue;
+        }
         let text = compact_text(found.as_str()).replace("(시행일)", "");
-        if !plain.contains(&text) || starts_proviso(&body[found.end()..]) {
+        if !plain.contains(&text) || (!on && starts_proviso(&body[found.end()..])) {
             return None;
         }
         count += 1;
     }
     (count > 0).then(|| {
-        body.lines()
+        let mut lines: Vec<String> = body
+            .lines()
             .map(|line| clause.replace_all(line, "").trim().to_owned())
             .filter(|line| line.contains("시행한다") || line.contains("적용한다"))
-            .collect()
+            .collect();
+        if !spans.is_empty() {
+            let sentences: Vec<String> = spans
+                .iter()
+                .map(|(from, to)| body[*from..*to].to_owned())
+                .collect();
+            r2_merge(&mut lines, &sentences);
+            r2_note(r2_sentences_note("plain", sentences, None));
+        }
+        lines
     })
 }
 
@@ -5659,7 +5896,17 @@ impl Prepared {
         source: &SourceRevision,
         llm: Option<&crate::llm_ledger::LlmLedger>,
     ) -> Self {
-        let occurrence = resolve_source(dataset, source, llm);
+        Self::resolve_rule2(dataset, source, llm, true)
+    }
+
+    /// `resolve_with` with rule 2 of compiler#9 turned off when `rule2` is false.
+    fn resolve_rule2(
+        dataset: &str,
+        source: &SourceRevision,
+        llm: Option<&crate::llm_ledger::LlmLedger>,
+        rule2: bool,
+    ) -> Self {
+        let occurrence = r2_enabled_scope(rule2, || resolve_source(dataset, source, llm));
         let gated = occurrence.as_ref().ok().and_then(|found| {
             let mut view = found.clone();
             view.apply_gate().then_some(view)
@@ -6203,8 +6450,124 @@ fn approval_not_applied(
 
 /// Resolves the dates of one source. `approvals` false skips the approvals with a gate policy and
 /// the gate marks: the rule chain alone (see `rule_chain`).
-#[cfg_attr(not(test), allow(clippy::unused_enumerate_index))]
 fn resolve_rules_with(
+    dataset: &str,
+    source: &SourceRevision,
+    approvals: bool,
+    llm: Option<&crate::llm_ledger::LlmLedger>,
+) -> Result<Occurrence> {
+    Ok(resolve_rule2(dataset, source, approvals, llm)?.0)
+}
+
+/// `resolve_rules_with` with the condition B codes of rule 2 (design-v5 5.4).
+///
+/// The chain runs once with rule 2 on the LLM path only. When it gives an unresolved ordinance
+/// revision, the chain runs again with the three parser points of rule 2. The second result is
+/// used only when it has a date and conditions 3, 6 and 7 hold; else the first result stays with
+/// its evidence (design-v5 5.3).
+fn resolve_rule2(
+    dataset: &str,
+    source: &SourceRevision,
+    approvals: bool,
+    llm: Option<&crate::llm_ledger::LlmLedger>,
+) -> Result<(Occurrence, BTreeSet<&'static str>)> {
+    if dataset != "ordinances" || !r2_enabled() {
+        let (base, _) = r2_scope(R2Mode::Off, || {
+            resolve_rules_base(dataset, source, approvals, llm)
+        });
+        return Ok((base?, BTreeSet::new()));
+    }
+    let (base, base_notes) = r2_scope(R2Mode::Llm, || {
+        resolve_rules_base(dataset, source, approvals, llm)
+    });
+    let base = base?;
+    let mut codes: BTreeSet<&'static str> =
+        base_notes.iter().filter_map(|note| note.code).collect();
+    if base.status != "unresolved" {
+        return Ok((base, codes));
+    }
+    let (rerun, notes) = r2_scope(R2Mode::Full, || {
+        resolve_rules_base(dataset, source, approvals, llm)
+    });
+    let rerun = rerun?;
+    let provisos: Vec<&R2Note> = notes
+        .iter()
+        .filter(|note| note.sentences.is_some())
+        .collect();
+    if notes.is_empty() {
+        return Ok((base, codes));
+    }
+    codes.extend(notes.iter().filter_map(|note| note.code));
+    let dated = rerun.enforcement_date.is_some()
+        && matches!(rerun.status.as_str(), "confirmed" | "estimated");
+    let path = rerun.gate.path;
+    let mut parser: BTreeSet<&'static str> = BTreeSet::new();
+    if dated {
+        if source.copy_conflict.is_some() {
+            parser.insert("copy-conflict");
+        }
+        if r2_protected(source) {
+            parser.insert("protected");
+        }
+        if rerun.date_evidence.get("llm_judgment").is_some() {
+            parser.insert("llm-in-rerun");
+        }
+        if provisos.iter().any(|note| note.cond3_fail) {
+            parser.insert("proviso-whole-or-no-part");
+        }
+        let site = match path {
+            Some("P2") => provisos
+                .iter()
+                .rev()
+                .find(|note| note.site == "P2")
+                .copied(),
+            Some(other) => notes
+                .iter()
+                .rev()
+                .find(|note| note.site == "date" && note.path == Some(other)),
+            None => None,
+        };
+        match site.and_then(|note| note.cond6) {
+            Some(true) => {}
+            Some(false) => {
+                parser.insert("own-section-unconfirmed");
+            }
+            None => {
+                parser.insert("no-site-note");
+            }
+        }
+        if source.repeal {
+            parser.insert("repeal-kind");
+        }
+        if provisos.is_empty() {
+            parser.insert("no-proviso-note");
+        }
+    } else {
+        parser.insert("no-date-after-proviso");
+    }
+    if !dated || !parser.is_empty() {
+        codes.extend(parser);
+        return Ok((base, codes));
+    }
+    let mut occurrence = rerun;
+    let sentences: Vec<String> = provisos
+        .iter()
+        .flat_map(|note| note.sentences.clone().unwrap_or_default())
+        .collect();
+    if let Some(evidence) = occurrence.date_evidence.as_object_mut() {
+        let mut lines: Vec<String> = evidence
+            .get("separate_application_timing")
+            .and_then(|value| serde_json::from_value(value.clone()).ok())
+            .unwrap_or_default();
+        r2_merge(&mut lines, &sentences);
+        evidence.insert("separate_application_timing".to_owned(), json!(lines));
+        add_id(evidence, "user_decisions", R2_DECISION);
+    }
+    Ok((occurrence, BTreeSet::new()))
+}
+
+#[cfg_attr(not(test), allow(clippy::unused_enumerate_index))]
+fn resolve_rules_base(
     dataset: &str,
     source: &SourceRevision,
     approvals: bool,
@@ -6369,6 +6732,15 @@ fn resolve_rules_with(
         text_derived = true;
         reason = selection.reason.clone();
         extra.insert("llm_judgment".to_owned(), selection.evidence.clone());
+        if let Some(sentences) = &selection.rule2_timing {
+            let mut lines: Vec<String> = extra
+                .get("separate_application_timing")
+                .and_then(|value| serde_json::from_value(value.clone()).ok())
+                .unwrap_or_default();
+            r2_merge(&mut lines, sentences);
+            extra.insert("separate_application_timing".to_owned(), json!(lines));
+            add_id(&mut extra, "user_decisions", R2_DECISION);
+        }
     }
     let mut marks = (false, false);
     let mut extraction_used = false;
@@ -6769,6 +7141,16 @@ fn resolve_rules_with(
                 extra.extend(evidence);
             }
             LabelOutcome::Applied(found, evidence) => {
+                if r2_on() {
+                    let label = evidence
+                        .get("attributed_label")
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .to_owned();
+                    let heading = r2_heading_ok(source, &r2_label_section(&label), date);
+                    let unit = compact_date(label.trim()) == Some(date);
+                    r2_note(r2_date_note("P3", heading || unit));
+                }
                 effective = Some(found);
                 path = Some("P3");
                 reason = "single addendum label date takes priority over the promulgation date"
@@ -6824,6 +7206,12 @@ fn resolve_rules_with(
             }
             effective = clause_date(text, publication);
             path = effective.map(|_| "P4");
+            if r2_on() {
+                let by_label = selected.len() == 1;
+                let ok = by_label
+                    || r2_unlabeled_ok(source, r2_label_evidence(&addenda, &body, publication));
+                r2_note(r2_date_note("P4", ok));
+            }
             reason = "approved clause in selected addendum".to_owned();
         } else if usable.is_empty()
             && observed_body_names(
@@ -6844,6 +7232,20 @@ fn resolve_rules_with(
             }
             effective = clause_date(&body, publication);
             path = effective.map(|_| "P5");
+            if r2_on()
+                && let Some(day) = publication
+            {
+                let sections = split_sections(&body, publication);
+                let unlabeled =
+                    || r2_unlabeled_ok(source, r2_label_evidence(&addenda, &body, publication));
+                let ok = match sections.as_slice() {
+                    [] => unlabeled(),
+                    [one] if one.label.trim().is_empty() && one.unreadable.is_none() => unlabeled(),
+                    [one] => r2_heading_ok(source, one, day),
+                    _ => false,
+                };
+                r2_note(r2_date_note("P5", ok));
+            }
             reason = "approved clause in source body".to_owned();
         } else if is_sentinel(&source.enforcement)
             && usable.is_empty()
@@ -6918,6 +7320,15 @@ fn resolve_rules_with(
                 } else {
                     effective = Some(date);
                     path = Some("P9");
+                    if r2_on() {
+                        let ok = if section.label.trim().is_empty() && section.unreadable.is_none()
+                        {
+                            r2_unlabeled_ok(source, r2_label_evidence(&addenda, &body, publication))
+                        } else {
+                            r2_heading_ok(source, section, date)
+                        };
+                        r2_note(r2_date_note("P9", ok));
+                    }
                     reason =
                         "attributed addendum sets effect on the day of promulgation".to_owned();
                     extra.insert(
@@ -7143,11 +7554,13 @@ impl DatePlan {
             keep_xml,
             llm,
             &BTreeSet::new(),
+            &BTreeSet::new(),
         )
     }
 
     /// `from_sources_with` that keeps the former result for each rule 1 revision in `excluded`
-    /// (pairs of identity and revision). `replay_violations` gives the pairs to exclude.
+    /// and resolves each revision in `rule2_off` without rule 2 (pairs of identity and revision).
+    /// `replay_violations` and `rule2_withdrawn` give the pairs.
     pub fn from_sources_excluding(
         dataset: &str,
         enforcement: bool,
@@ -7155,13 +7568,16 @@ impl DatePlan {
         keep_xml: bool,
         llm: Option<&crate::llm_ledger::LlmLedger>,
         excluded: &BTreeSet<(String, String)>,
+        rule2_off: &BTreeSet<(String, String)>,
     ) -> Result<Self> {
         Self::assemble(
             dataset,
             enforcement,
             sources.into_iter().map(|source| {
                 let source = source?;
-                let prepared = Prepared::resolve_with(dataset, &source, llm);
+                let key = (source.identity.clone(), source.revision.clone());
+                let prepared =
+                    Prepared::resolve_rule2(dataset, &source, llm, !rule2_off.contains(&key));
                 Ok((source, prepared))
             }),
             keep_xml,
@@ -7171,14 +7587,20 @@ impl DatePlan {
         )
     }
 
-    /// Builds the enforcement plan and keeps the former result for each rule 1 revision whose
-    /// replay order breaks against an adjacent revision (user-c9-u1-recommended-20261201 Q6, Q12).
+    /// Builds the plan of an ordinance entry point and keeps the former results that the user
+    /// decisions of compiler#9 ask for. The plan is built again from `sources`, after the former
+    /// plan is dropped, until nothing changes:
     ///
-    /// A violation adds the revision to the excluded set and the whole plan is built again from
-    /// `sources`, after the former plan is dropped. The excluded set only grows inside the rule 1
-    /// revisions, so the loop ends.
-    pub fn from_sources_replay_checked<I>(
+    /// - in the enforcement mode, a rule 1 revision whose replay order breaks against an adjacent
+    ///   revision keeps its former result (user-c9-u1-recommended-20261201 Q6, Q12; the default
+    ///   mode does not check the order, user-c9-u1-default-mode-20261201);
+    /// - in both modes, a revision whose rule 2 result a later step of the plan took away resolves
+    ///   without rule 2 (Q13).
+    ///
+    /// Both sets only grow, so the loop ends.
+    pub fn from_sources_checked<I>(
         dataset: &str,
+        enforcement: bool,
         mut sources: impl FnMut() -> Result<I>,
         keep_xml: bool,
         llm: Option<&crate::llm_ledger::LlmLedger>,
@@ -7187,16 +7609,50 @@ impl DatePlan {
         I: IntoIterator<Item = Result<SourceRevision>>,
     {
         let mut excluded = BTreeSet::new();
+        let mut rule2_off = BTreeSet::new();
         loop {
-            let plan =
-                Self::from_sources_excluding(dataset, true, sources()?, keep_xml, llm, &excluded)?;
-            let violations = plan.replay_violations();
-            if violations.is_empty() {
+            let plan = Self::from_sources_excluding(
+                dataset,
+                enforcement,
+                sources()?,
+                keep_xml,
+                llm,
+                &excluded,
+                &rule2_off,
+            )?;
+            let violations = if enforcement {
+                plan.replay_violations()
+            } else {
+                BTreeMap::new()
+            };
+            let withdrawn = plan.rule2_withdrawn();
+            if violations.is_empty() && withdrawn.is_empty() {
                 return Ok(plan);
             }
             drop(plan);
             excluded.extend(violations.into_keys());
+            rule2_off.extend(withdrawn);
         }
+    }
+
+    /// The revisions with an occurrence that rule 2 dated and that a later step of the plan (the
+    /// gate, the LLM next-revision check, the repeal rule, the cross-check) left without a date.
+    pub fn rule2_withdrawn(&self) -> BTreeSet<(String, String)> {
+        self.revisions
+            .iter()
+            .filter(|revision| {
+                revision.occurrences.iter().any(|occurrence| {
+                    occurrence.date_evidence["user_decisions"]
+                        .as_array()
+                        .is_some_and(|ids| ids.iter().any(|id| id == R2_DECISION))
+                        && !matches!(
+                            occurrence.status.as_str(),
+                            "confirmed" | "estimated" | "llm"
+                        )
+                })
+            })
+            .map(|revision| (revision.identity.clone(), revision.revision.clone()))
+            .collect()
     }
 
     /// Builds the plan from sources that were resolved and rendered as they were read.
@@ -9500,7 +9956,13 @@ mod tests {
                 "ordinances",
                 &revision("조례", "일부개정", "20141021", 2556, &text),
             );
-            assert_eq!(status, "unresolved", "{clause}");
+            // Rule 2 of compiler#9: a proviso that names a part keeps the main date.
+            let expected = if clause.contains("다만") {
+                "confirmed"
+            } else {
+                "unresolved"
+            };
+            assert_eq!(status, expected, "{clause}");
         }
         let text = format!("부칙 <2014. 10. 21 조례 제2556호> {PLAIN}\n");
         for (dataset, category, amendment) in [
@@ -10116,12 +10578,16 @@ mod tests {
                 "\n다만, 제3조는 2020년 1월 1일부터 시행한다.",
             ] {
                 let text = format!("제1조(시행일) {plain}{tail}\n");
-                let found = resolve(
-                    "ordinances",
-                    &revision("조례", amendment, "20100601", 1, &text),
-                )
-                .unwrap();
+                let source = revision("조례", amendment, "20100601", 1, &text);
+                let found = r2_enabled_scope(false, || resolve("ordinances", &source)).unwrap();
                 assert_eq!(found.status, "unresolved", "{amendment} {tail:?}");
+                // Rule 2 of compiler#9: the proviso names a part of an enactment.
+                let found = resolve("ordinances", &source).unwrap();
+                assert_eq!(
+                    (found.status.as_str(), found.enforcement_date.as_deref()),
+                    ("confirmed", Some("2010-06-01")),
+                    "{amendment} {tail:?}"
+                );
             }
         }
         // The body branch reads the same function, so the proviso blocks it as well.
@@ -10230,17 +10696,20 @@ mod tests {
         ];
         let found = resolve("ordinances", &amendment_text_source("일부개정", &labelled)).unwrap();
         assert_eq!(found.enforcement_date.as_deref(), Some("2004-12-01"));
-        // Excluded amendment kinds, provisos and relative periods stay unresolved as before.
-        for lines in [
-            vec![
-                "부 칙",
-                "이 조례는 공포한 날부터 시행한다. 다만, 제3조는 따로 정한다.",
-            ],
-            vec!["부 칙", "이 조례는 공포 후 1개월이 경과한 날부터 시행한다."],
-        ] {
-            let found = resolve("ordinances", &amendment_text_source("제정", &lines)).unwrap();
-            assert_eq!(found.status, "unresolved", "{lines:?}");
-        }
+        // Excluded amendment kinds and relative periods stay unresolved as before.
+        let proviso = [
+            "부 칙",
+            "이 조례는 공포한 날부터 시행한다. 다만, 제3조는 따로 정한다.",
+        ];
+        let relative = ["부 칙", "이 조례는 공포 후 1개월이 경과한 날부터 시행한다."];
+        let source = amendment_text_source("제정", &proviso);
+        let found = r2_enabled_scope(false, || resolve("ordinances", &source)).unwrap();
+        assert_eq!(found.status, "unresolved");
+        // Rule 2 of compiler#9: the proviso names a part of an enactment.
+        let found = resolve("ordinances", &source).unwrap();
+        assert_eq!(found.enforcement_date.as_deref(), Some("2004-11-05"));
+        let found = resolve("ordinances", &amendment_text_source("제정", &relative)).unwrap();
+        assert_eq!(found.status, "unresolved");
         let found = resolve("ordinances", &amendment_text_source("타법개정", &labelled)).unwrap();
         assert_eq!(found.status, "unresolved");
     }
@@ -10616,13 +11085,24 @@ mod tests {
         // Directly after the effective sentence, in the general branch, the label branch and the
         // attributed branch alike: unresolved, whatever the proviso says (MST 669104, 734546,
         // 1138933, 816776, 828108, 1076163, 912881).
-        for tail in [
-            " 단, 제4조 및 제5조에 관한 사항은 2009년 7월 1일부터 시행한다.",
-            " 단, 1998. 10. 1부터 적용한다.",
-            " 단, 지방자치단체장의 선거가 있는 해는 선거 이후에 장학금을 지급한다.",
-            " 단 제4조는 따로 정한다.",
-            " 다만, 제11조(시상) 문학상은 2001년도에 한해 12월에 시상한다.",
+        // Rule 2 of compiler#9 keeps the date when the proviso names a part (`names`).
+        for (tail, names) in [
+            (
+                " 단, 제4조 및 제5조에 관한 사항은 2009년 7월 1일부터 시행한다.",
+                true,
+            ),
+            (" 단, 1998. 10. 1부터 적용한다.", false),
+            (
+                " 단, 지방자치단체장의 선거가 있는 해는 선거 이후에 장학금을 지급한다.",
+                false,
+            ),
+            (" 단 제4조는 따로 정한다.", true),
+            (
+                " 다만, 제11조(시상) 문학상은 2001년도에 한해 12월에 시상한다.",
+                true,
+            ),
         ] {
+            let expected = if names { "confirmed" } else { "unresolved" };
             let general = revision(
                 "조례",
                 "전부개정",
@@ -10630,19 +11110,24 @@ mod tests {
                 1,
                 &format!("{plain}{tail}\n"),
             );
-            let found = resolve("ordinances", &general).unwrap();
+            let found = r2_enabled_scope(false, || resolve("ordinances", &general)).unwrap();
             assert_eq!(found.status, "unresolved", "{tail}");
             assert_eq!(found.date_evidence["user_decision"], PROVISO_SCOPE_DECISION);
             assert_eq!(
                 found.date_evidence["proviso_after_effective_sentence"],
                 true
             );
+            assert_eq!(
+                resolve("ordinances", &general).unwrap().status,
+                expected,
+                "{tail}"
+            );
             let labelled = format!("부칙 (2010.6.1) {plain}{tail}\n");
             let single = revision("조례", "일부개정", "20100601", 1, &labelled);
-            assert_eq!(outcome("ordinances", &single).0, "unresolved", "{tail}");
+            assert_eq!(outcome("ordinances", &single).0, expected, "{tail}");
             let more = format!("부칙 (2003.1.6) {plain}\n{labelled}");
             let attributed = revision("조례", "일부개정", "20100601", 1, &more);
-            assert_eq!(outcome("ordinances", &attributed).0, "unresolved", "{tail}");
+            assert_eq!(outcome("ordinances", &attributed).0, expected, "{tail}");
         }
         // A proviso of another sentence is ignored (MST 1148409, 959662, 969605): the date
         // of the effective sentence stands, in all three branches.
@@ -10695,12 +11180,15 @@ mod tests {
             1,
             &format!("{plain}\n② 다만, 제4조는 따로 정한다.\n"),
         );
-        let found = resolve("ordinances", &marked).unwrap();
+        let found = r2_enabled_scope(false, || resolve("ordinances", &marked)).unwrap();
         assert_eq!(found.status, "unresolved");
         assert_eq!(
             found.date_evidence["lead_ruling"],
             json!([PARAGRAPH_MARK_RULING])
         );
+        // Rule 2 of compiler#9: the proviso across the mark names article 4.
+        let found = resolve("ordinances", &marked).unwrap();
+        assert_eq!(found.enforcement_date.as_deref(), Some("2010-06-01"));
         let plain_proviso = revision(
             "조례",
             "전부개정",
@@ -10708,9 +11196,11 @@ mod tests {
             1,
             &format!("{plain} 다만, 제4조는 따로 정한다.\n"),
         );
-        let found = resolve("ordinances", &plain_proviso).unwrap();
+        let found = r2_enabled_scope(false, || resolve("ordinances", &plain_proviso)).unwrap();
         assert_eq!(found.status, "unresolved");
         assert!(found.date_evidence.get("lead_ruling").is_none());
+        let found = resolve("ordinances", &plain_proviso).unwrap();
+        assert_eq!(found.enforcement_date.as_deref(), Some("2010-06-01"));
         // Another subject's application time is not a proviso and stays separate evidence.
         let timing = "제2조(요금) 주차요금 징수는 2000년 2월 1일부터 시행한다.";
         let text = format!("부칙 (2010.6.1) 제1조(시행일) {plain}\n{timing}\n");
@@ -11125,7 +11615,8 @@ mod tests {
                 "{timing}"
             );
         }
-        // The same sentences written as a proviso of the general sentence are unresolved.
+        // The same sentences written as a proviso of the general sentence were unresolved. Rule 2
+        // of compiler#9 keeps the date of the general sentence: the proviso names article 4.
         for proviso in [
             "다만, 제4조는 2008년 1월 1일부터 시행한다.",
             "단, 제4조는 2008년 1월 1일부터 시행한다.",
@@ -11135,8 +11626,16 @@ mod tests {
                 format!("부칙 (2010.6.1) 제1조(시행일) {plain} {proviso}\n"),
                 format!("부칙 (2010.6.1) 제1조(시행일) {plain}\n② {proviso}\n"),
             ] {
-                let (status, date, _) = label_outcome("조례", "일부개정", "20100601", &text);
+                let (status, date, _) = r2_enabled_scope(false, || {
+                    label_outcome("조례", "일부개정", "20100601", &text)
+                });
                 assert_eq!((status.as_str(), date), ("unresolved", None), "{text}");
+                let (status, date, _) = label_outcome("조례", "일부개정", "20100601", &text);
+                assert_eq!(
+                    (status.as_str(), date.as_deref()),
+                    ("confirmed", Some("2010-06-01")),
+                    "{text}"
+                );
             }
         }
     }
@@ -11269,12 +11768,34 @@ mod tests {
     }
 
     fn expect(source: &SourceRevision, status: &str, date: Option<&str>, name: &str) {
-        let (got_status, got_date) = settle(source);
+        let (got_status, got_date) = r2_enabled_scope(false, || settle(source));
         assert_eq!(
             (got_status.as_str(), got_date.as_deref()),
             (status, date),
             "{name}"
         );
+        // Rule 2 of compiler#9 changes a result only when it records its decision, and then the
+        // revision has the date of the main sentence and the proviso sentence as timing.
+        let found = resolve("ordinances", source).unwrap();
+        let rule2 = found.date_evidence["user_decisions"]
+            .as_array()
+            .is_some_and(|ids| ids.iter().any(|id| id == R2_DECISION));
+        if rule2 {
+            assert_eq!(status, "unresolved", "{name}");
+            assert_eq!(found.status, "confirmed", "{name}");
+            assert!(
+                found.date_evidence["separate_application_timing"]
+                    .as_array()
+                    .is_some_and(|lines| !lines.is_empty()),
+                "{name}"
+            );
+        } else {
+            assert_eq!(
+                (found.status.as_str(), found.enforcement_date.as_deref()),
+                (status, date),
+                "{name}"
+            );
+        }
     }
 
     #[test]
@@ -20727,10 +21248,22 @@ mod llm_tests {
         );
         let quote =
             "이 조례는 공포한 날부터 시행한다. 단 제3조제5항은 2011년 7월 1일부터 시행한다.";
-        let built = plan(
-            vec![one.clone()],
-            &ledger(&[(&one, judged("promulgation_day", "2011-04-15", quote), None)]),
-        );
+        // The judgment records the chain of its time, before rule 2.
+        let judged_ledger = r2_enabled_scope(false, || {
+            ledger(&[(&one, judged("promulgation_day", "2011-04-15", quote), None)])
+        });
+        // The plan resolves the revision without rule 2 when its pair is in the last set.
+        let off = BTreeSet::from([(one.identity.clone(), one.revision.clone())]);
+        let built = DatePlan::from_sources_excluding(
+            "ordinances",
+            true,
+            [Ok(one.clone())],
+            true,
+            Some(&judged_ledger),
+            &BTreeSet::new(),
+            &off,
+        )
+        .unwrap();
         let found = built.occurrence(0);
         assert_eq!(found.status, "unresolved");
         assert!(
@@ -20739,6 +21272,15 @@ mod llm_tests {
             blocking(found)
         );
         assert_eq!(found.date_evidence["date_withheld"], "llm-sentence-blocked");
+        // Rule 2 of compiler#9: the parser chain now reads the labelled section (P3); its date
+        // differs from the chain at judgment time, so the judgment is not applied (B3).
+        let built = plan(vec![one.clone()], &judged_ledger);
+        let found = built.occurrence(0);
+        assert_eq!(
+            (found.status.as_str(), found.enforcement_date.as_deref()),
+            ("confirmed", Some("2011-04-15"))
+        );
+        assert!(found.date_evidence["llm_not_applied"].is_object());
     }
 
     #[test]
