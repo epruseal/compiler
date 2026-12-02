@@ -7886,7 +7886,8 @@ impl DatePlan {
             );
             evidence["rule"] = json!(occurrence.reason);
             // The rules that applied stay on record next to the cap that replaced the date.
-            for list in ["user_decisions", "lead_rulings"] {
+            // The reason that a judgment selected no date stays too (compiler#19).
+            for list in ["user_decisions", "lead_rulings", "llm_not_applied"] {
                 if let Some(items) = occurrence.date_evidence.get(list) {
                     evidence[list] = items.clone();
                 }
@@ -8034,10 +8035,13 @@ impl DatePlan {
 
     /// Compares the parser date of each revision copy with the usable cross-check of the ledger
     /// (design-v3.5-crosscheck.md 4 and 5, `lead-c2-crosscheck-demote-20261117`). A cross-check
-    /// never gives a date. When the LLM date differs from the final parser date, every dated copy
-    /// of that revision becomes unresolved (undated without a promulgation date) with both
-    /// candidate dates. Agreement and a cross-check that does not apply only add the evidence
-    /// `llm_cross_check`. It runs after every other processing of the plan and before the ranks.
+    /// never gives a date. If one copy disagrees, the check takes the date away from every dated
+    /// copy of the revision. The copies then have status unresolved (undated without a
+    /// promulgation date). The candidate dates include the parser date and all distinct LLM
+    /// dates of the copies that disagree. Every other dated copy gets the result `copy-withheld`,
+    /// with or without its own cross-check. The check puts its own result, if any, under `own`.
+    /// If no copy disagrees, the check only adds the evidence `llm_cross_check`. The check runs
+    /// after all other steps of the plan and before the ranks.
     fn check_llm_cross(&mut self, ledger: &crate::llm_ledger::LlmLedger) {
         // The next revision of an identity, in the order key of `check_llm_next_revisions`.
         let key = |plan: &Self, source: usize| -> Option<(String, u64, String)> {
@@ -21471,6 +21475,51 @@ mod llm_tests {
         assert_eq!(
             missing.occurrence(0).date_evidence["llm_not_applied"]["reason"],
             "quote-not-found"
+        );
+    }
+
+    #[test]
+    fn a_judgment_recorded_under_the_label_cap_keeps_its_reason_after_the_cap() {
+        // compiler#19: the label cap makes new evidence for the capped copy. The reason that the
+        // judgment selected no date stays in it.
+        let capped = source(
+            "700005",
+            "20110310",
+            "99991231",
+            "일부개정",
+            "부칙 <2011.6.1>\n이 조례는 공포한 날부터 시행한다.",
+        );
+        let next = source(
+            "700006",
+            "20110501",
+            "99991231",
+            "일부개정",
+            "부칙 <2011.5.1>\n이 조례는 공포한 날부터 시행한다.",
+        );
+        let rule = format!(
+            "effective date is unresolved; {LABEL_AFTER_NEXT_DECISION}: the label date 2011-06-01 is on or after the promulgation date 2011-05-01 of the next revision 700006"
+        );
+        let built = plan(
+            vec![capped.clone(), next],
+            &ledger(&[(
+                &capped,
+                judged(
+                    "promulgation_day",
+                    "2011-03-10",
+                    "이 조례는 공포한 날부터 시행한다.",
+                ),
+                Some(&rule),
+            )]),
+        );
+        let found = built.occurrence(0);
+        assert_eq!(found.status, "unresolved");
+        assert_eq!(
+            found.date_evidence["decision"],
+            "label-date-after-next-revision"
+        );
+        assert_eq!(
+            found.date_evidence["llm_not_applied"]["reason"],
+            "recorded-after-gate"
         );
     }
 
