@@ -1110,10 +1110,11 @@ mod proviso_main_date_tests {
 
     #[test]
     fn t13_a_proviso_passed_where_no_date_comes_from_counts_as_well() {
-        // The target section (P2) passes the proviso and the date comes from the block (P4).
-        let earlier = "이 조례는 공포한 날부터 시행한다.";
-        let own = "부칙\n이 조례는 공포한 날부터 시행한다. 다만, 이 조례 시행 전의 행위는 종전에 따른다.";
-        let one = units("800132", "일부개정", &[("20100101", earlier), ("20110415", own)]);
+        // The target section (P2) passes the proviso and the date comes from another block (P4)
+        // that has no proviso.
+        let passed = "부칙\n이 조례는 2011년 5월 1일부터 시행한다. 다만, 이 조례 시행 전의 행위는 종전에 따른다.";
+        let dated = "이 조례는 공포한 날부터 시행한다.";
+        let one = units("800132", "일부개정", &[("20100101", passed), ("20110415", dated)]);
         assert!(codes(&one, None).contains("proviso-whole-or-no-part"), "{:?}", codes(&one, None));
         kept(std::slice::from_ref(&one), None, "800132");
     }
@@ -1153,8 +1154,17 @@ mod proviso_main_date_tests {
             kept(std::slice::from_ref(&one), None, "800151");
         }
         // An unreadable label.
-        let one = ordinance("800152", "20110415", "일부개정", &format!("부칙 (2011. 4. ) {part}"));
-        kept(std::slice::from_ref(&one), None, "800152");
+        // An unreadable label and a label of another revision, with an explicit main date that the
+        // target section (P2) reads.
+        let explicit = "이 조례는 2011년 5월 1일부터 시행한다. 다만, 제3조는 2011년 7월 1일부터 시행한다.";
+        for (revision, label) in [("800152", "(2011. 4. )"), ("800154", "(2010.1.1.)")] {
+            let one = ordinance(revision, "20110415", "일부개정", &format!("부칙 {label} {explicit}"));
+            assert!(codes(&one, None).contains("own-section-unconfirmed"), "{revision} {:?}", codes(&one, None));
+            kept(std::slice::from_ref(&one), None, revision);
+        }
+        let one = ordinance("800155", "20110415", "일부개정", &format!("부칙 (2011.4.15.) {explicit}"));
+        let plan = build(std::slice::from_ref(&one), true, None);
+        assert_eq!(date(found(&plan, "800155")), ("confirmed", Some("2011-05-01")));
         // The quote is in two sections and one of them belongs to another revision.
         let text = format!("부칙 (2010.1.1.) {T1_QUOTE}\n부칙 (2011.4.15.) {T1_QUOTE}\n");
         let one = rule_named("800153", &text);
@@ -1169,6 +1179,10 @@ mod proviso_main_date_tests {
         let mut one = ordinance("800221", "20110415", "일부개정", &own_last(part));
         one.promulgation = String::new();
         kept(std::slice::from_ref(&one), None, "800221");
+        // An undated revision stays undated although the rerun chain reads an explicit date.
+        let one = ordinance("800223", "", "제정", "이 조례는 2011년 5월 1일부터 시행한다. 다만, 제3조는 2011년 7월 1일부터 시행한다.");
+        assert_eq!(without_rule2(&one, None).status, "undated");
+        kept(std::slice::from_ref(&one), None, "800223");
         // "<단서생략>" is not a proviso: the former result stays, without the decision.
         let one = ordinance("800222", "20110415", "일부개정", &own_last("이 조례는 공포한 날부터 시행한다. <단서생략>"));
         kept(std::slice::from_ref(&one), None, "800222");
