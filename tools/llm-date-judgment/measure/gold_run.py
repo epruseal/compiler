@@ -154,6 +154,8 @@ def score(out):
             j = e.get('judgment') or {}
             if j and (e.get('call') or {}).get('exit') == 0 and not (e.get('call') or {}).get('is_error'):
                 meta_, fields_ = source_text.read_source(item['path'], case['dataset'])
+                if meta_['source_sha256'] != (e.get('key') or {}).get('source_sha256'):
+                    raise ValueError('source digest differs from the judgment; run the sample again')
                 ok_, res_ = checks.check(j, meta_, fields_, item.get('next_promulgation'))
                 e['stored_adoptable'] = e.get('adoptable')
                 e['adoptable'] = ok_
