@@ -1039,4 +1039,26 @@ mod proviso_main_date_tests {
         assert!(codes(&one, None).contains("no-date-after-proviso"), "{:?}", codes(&one, None));
         kept(std::slice::from_ref(&one), None, "800021");
     }
+
+    #[test]
+    fn t22_registered_and_protected_revisions_are_unchanged() {
+        // The LLM protection list of the repository; some of its revisions are also registered.
+        let protected: Vec<String> = serde_json::from_str::<Value>(include_str!("../data/llm-protected-revisions.json"))
+            .unwrap()["revisions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|item| item["dataset"] == "ordinances")
+            .map(|item| item["revision"].as_str().unwrap().to_owned())
+            .collect();
+        let mut reached = 0;
+        for revision in &protected {
+            let one = ordinance(revision, "20110415", "일부개정", &own_last("이 조례는 공포한 날부터 시행한다. 다만, 제3조의 개정규정은 2011년 7월 1일부터 시행한다."));
+            if codes(&one, None).contains("protected") {
+                reached += 1;
+            }
+            kept(std::slice::from_ref(&one), None, revision);
+        }
+        assert!(reached > 0, "no protected revision reached the parser check");
+    }
 }
