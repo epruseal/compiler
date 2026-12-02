@@ -326,6 +326,26 @@ fn r2_first_proviso_word(quote: &str) -> Option<usize> {
     None
 }
 
+/// Tells whether byte `at` of `text` lies inside a proviso sentence that starts at or after
+/// `from` (5.2 condition 5: a quote that starts inside a proviso confirms no main date).
+fn r2_starts_in_proviso(text: &str, from: usize, at: usize) -> bool {
+    let mut previous: Option<char> = None;
+    for (offset, ch) in text[from..at].char_indices() {
+        let start = from + offset;
+        let boundary = previous.is_none_or(|last| {
+            last.is_whitespace() || last.is_ascii_punctuation() || "，。、（）「」".contains(last)
+        });
+        if boundary && (ch == '다' || ch == '단') && proviso_word(&text[start..]) {
+            let (_, end) = r2_proviso_span(text, start);
+            if at < end {
+                return true;
+            }
+        }
+        previous = Some(ch);
+    }
+    false
+}
+
 /// 5.2 condition 5, the second criterion, on the part of the quote before the first proviso.
 fn r2_prefix_date(prefix: &str, date: Date, publication: Option<Date>) -> bool {
     static DATE: LazyLock<Regex> = LazyLock::new(|| {
@@ -903,6 +923,13 @@ mod proviso_main_date_tests {
     fn t23_rule_1_goes_first() {
         use super::own_addendum_tests::previous;
         let sources = [previous(), rule1_with_proviso("200")];
+        // No label of a rule 1 revision is its own, so rule 2 gives it no date (design-u2-v2 2,
+        // v5 5.2 condition 6): the conditions do not overlap and the plan has rule 1 only.
+        let found_codes = codes(&sources[1], None);
+        assert!(
+            found_codes.contains("own-section-unconfirmed") || found_codes.contains("no-date-after-proviso"),
+            "{found_codes:?}"
+        );
         let plan = build(&sources, true, None);
         let got = found(&plan, "200");
         assert!(own_addendum_applied(got), "{:?}", got.date_evidence);
@@ -1060,5 +1087,91 @@ mod proviso_main_date_tests {
             kept(std::slice::from_ref(&one), None, revision);
         }
         assert!(reached > 0, "no protected revision reached the parser check");
+    }
+
+    #[test]
+    fn t28_an_explicit_main_date_stays_the_date_at_every_parser_point() {
+        // 788769 form: the main sentence names a date and the proviso names the promulgation day.
+        let main = "이 조례는 2011년 5월 1일부터 시행한다. 다만, 제3조는 공포한 날부터 시행한다.";
+        let earlier = "이 조례는 공포한 날부터 시행한다.";
+        for one in [
+            ordinance("800281", "20110415", "제정", main),
+            ordinance("800282", "20110415", "제정", &format!("부칙\n{main}")),
+            units("800283", "일부개정", &[("20100101", earlier), ("20110415", main)]),
+            ordinance("800284", "20110415", "일부개정", &own_last(main)),
+            ordinance("800285", "20110415", "일부개정", &format!("부칙 <2011.4.15>\n{main}")),
+        ] {
+            let plan = build(std::slice::from_ref(&one), true, None);
+            let got = found(&plan, &one.revision);
+            assert_eq!(date(got), ("confirmed", Some("2011-05-01")), "{} {:?}", one.revision, got.date_evidence);
+            assert!(decided(got), "{}", one.revision);
+        }
+    }
+
+    #[test]
+    fn t13_a_proviso_passed_where_no_date_comes_from_counts_as_well() {
+        // The target section (P2) passes the proviso and the date comes from the block (P4).
+        let earlier = "이 조례는 공포한 날부터 시행한다.";
+        let own = "부칙\n이 조례는 공포한 날부터 시행한다. 다만, 이 조례 시행 전의 행위는 종전에 따른다.";
+        let one = units("800132", "일부개정", &[("20100101", earlier), ("20110415", own)]);
+        assert!(codes(&one, None).contains("proviso-whole-or-no-part"), "{:?}", codes(&one, None));
+        kept(std::slice::from_ref(&one), None, "800132");
+    }
+
+    #[test]
+    fn t14_a_main_sentence_read_into_the_proviso_or_a_quote_inside_it_confirms_no_date() {
+        // The reader range runs into the proviso: the sentence counts as unread, and the part
+        // before the proviso does not give the judgment date.
+        let text = "부칙 (2011.4.15.) 이 조례는 공포한 날부터 시행하되, 단 제7조제2항은 2011년 1월 1일부터 시행한다.";
+        let quote = "이 조례는 공포한 날부터 시행하되, 단 제7조제2항은 2011년 1월 1일부터 시행한다.";
+        let proviso = "단 제7조제2항은 2011년 1월 1일부터 시행한다.";
+        let one = rule_named("800141", text);
+        let llm = ledger(&[(&one, "explicit_date", "2011-01-01", quote, Some(proviso))]);
+        assert!(codes(&one, Some(&llm)).contains("main-date-not-confirmed"));
+        kept(std::slice::from_ref(&one), Some(&llm), "800141");
+        // A quote that starts inside the proviso confirms no main date, even with one date.
+        let one = rule_named("800142", T1);
+        let inside = "제3조제5항은 2011년 7월 1일부터 시행한다.";
+        let llm = ledger(&[(&one, "explicit_date", "2011-07-01", inside, None)]);
+        assert!(codes(&one, Some(&llm)).contains("main-date-not-confirmed"));
+        kept(std::slice::from_ref(&one), Some(&llm), "800142");
+        let at = T1.find("제3조제5항").unwrap();
+        assert!(r2_starts_in_proviso(T1, 0, at));
+        assert!(!r2_starts_in_proviso(T1, 0, T1.find("이 조례").unwrap()));
+        // "예술단 단원": a word that ends in 단 before a word in 단 starts no proviso.
+        let art = "예술단 단원은 2011년 7월 1일부터 위촉한다.";
+        assert!(!r2_starts_in_proviso(art, 0, art.find("2011").unwrap()));
+    }
+
+    #[test]
+    fn t15_sections_that_are_not_confirmed_as_own_keep_the_former_result() {
+        let part = "이 조례는 공포한 날부터 시행한다. 다만, 제3조는 2011년 7월 1일부터 시행한다.";
+        // An unlabeled section next to other label evidence, even for an enactment.
+        for amendment in ["일부개정", "제정"] {
+            let text = format!("부칙 (2010.1.1.) 이 조례는 공포한 날부터 시행한다.\n부칙\n{part}\n");
+            let one = ordinance("800151", "20110415", amendment, &text);
+            kept(std::slice::from_ref(&one), None, "800151");
+        }
+        // An unreadable label.
+        let one = ordinance("800152", "20110415", "일부개정", &format!("부칙 (2011. 4. ) {part}"));
+        kept(std::slice::from_ref(&one), None, "800152");
+        // The quote is in two sections and one of them belongs to another revision.
+        let text = format!("부칙 (2010.1.1.) {T1_QUOTE}\n부칙 (2011.4.15.) {T1_QUOTE}\n");
+        let one = rule_named("800153", &text);
+        let llm = ledger(&[(&one, "promulgation_day", "2011-04-15", T1_QUOTE, Some(T1_PROVISO))]);
+        assert!(codes(&one, Some(&llm)).contains("own-section-unconfirmed"), "{:?}", codes(&one, Some(&llm)));
+        kept(std::slice::from_ref(&one), Some(&llm), "800153");
+    }
+
+    #[test]
+    fn t22_no_promulgation_date_and_the_omitted_proviso_mark_are_unchanged() {
+        let part = "이 조례는 공포한 날부터 시행한다. 다만, 제3조는 2011년 7월 1일부터 시행한다.";
+        let mut one = ordinance("800221", "20110415", "일부개정", &own_last(part));
+        one.promulgation = String::new();
+        kept(std::slice::from_ref(&one), None, "800221");
+        // "<단서생략>" is not a proviso: the former result stays, without the decision.
+        let one = ordinance("800222", "20110415", "일부개정", &own_last("이 조례는 공포한 날부터 시행한다. <단서생략>"));
+        kept(std::slice::from_ref(&one), None, "800222");
+        assert_eq!(date(&without_rule2(&one, None)).0, "confirmed");
     }
 }

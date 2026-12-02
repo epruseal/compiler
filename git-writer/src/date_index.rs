@@ -3639,7 +3639,9 @@ fn llm_approval(
                     }
                 }
                 if counted.is_empty() {
-                    first > 0 && r2_prefix_date(&quote[..first], date, publication)
+                    first > 0
+                        && !r2_starts_in_proviso(text, from, at)
+                        && r2_prefix_date(&quote[..first], date, publication)
                 } else {
                     counted.iter().all(|same| *same)
                 }
@@ -11783,6 +11785,30 @@ mod tests {
         if rule2 {
             assert_eq!(status, "unresolved", "{name}");
             assert_eq!(found.status, "confirmed", "{name}");
+            // The date is the promulgation day or a date written before the first proviso.
+            let day = found.enforcement_date.clone().unwrap();
+            let xml = String::from_utf8_lossy(&source.xml).into_owned();
+            let before: String = xml[..r2_first_proviso_word(&xml).unwrap_or(xml.len())]
+                .chars()
+                .filter(|ch| !ch.is_whitespace())
+                .collect();
+            let (y, m, d) = (
+                &day[..4],
+                day[5..7].trim_start_matches('0'),
+                day[8..].trim_start_matches('0'),
+            );
+            let promulgation = format!(
+                "{}-{}-{}",
+                &source.promulgation[..4],
+                &source.promulgation[4..6],
+                &source.promulgation[6..]
+            );
+            assert!(
+                day == promulgation
+                    || before.contains(&format!("{y}년{m}월{d}일"))
+                    || before.contains(&format!("{y}.{m}.{d}")),
+                "{name} {day}"
+            );
             assert!(
                 found.date_evidence["separate_application_timing"]
                     .as_array()
