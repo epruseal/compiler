@@ -13,6 +13,7 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 sys.path.insert(0, str(ROOT / 'measure'))
 import full_scan  # noqa: E402
+import protect_classify  # noqa: E402
 import source_text  # noqa: E402
 
 FIXTURES = Path(__file__).resolve().parent / 'fixtures'
@@ -104,6 +105,7 @@ class ScanTest(unittest.TestCase):
         self.assertEqual(row['eff_class'], 'sentinel_99991231')
         self.assertEqual(row['sha256'], hashlib.sha256(raw).hexdigest())
         self.assertEqual(row['bytes'], len(raw))
+        self.assertEqual(row['text_chars']['조내용'], len('제1조목적'))
         self.assertTrue(no_nul(row), row)
         self.assertEqual(err.splitlines(), [warning(2, path)])
 
@@ -116,8 +118,10 @@ class ScanTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             path = os.path.join(tmp, 'boundary.xml')
             Path(path).write_bytes(raw)
-            row, _ = scan_quietly(path)
+            row, err = scan_quietly(path)
         self.assertEqual(row['eff_raw'], '20200101')
+        self.assertEqual(row['serial'], '1')
+        self.assertEqual(err.splitlines(), [warning(1, path)])
 
     def test_control_nul_free_file_has_no_warning(self):
         """Control (passes before the fix too)."""
@@ -125,6 +129,23 @@ class ScanTest(unittest.TestCase):
         row, err = scan_quietly(path)
         self.assertNotIn('error', row)
         self.assertEqual(err, '')
+
+
+class ProtectedCopiesTest(unittest.TestCase):
+    def test_identity_drops_nul_but_the_hash_uses_raw_bytes(self):
+        for dataset, folder, revision, tag in (
+                ('ordinances', 'ordinance', '480037', '자치법규ID'),
+                ('admrules', 'admrule', '2200000088451', '행정규칙ID')):
+            with self.subTest(dataset=dataset), tempfile.TemporaryDirectory() as tmp:
+                cache = Path(tmp)
+                source = cache / folder / f'{revision}.xml'
+                source.parent.mkdir()
+                raw = f'<root><{tag}>12\0' f'34</{tag}></root>'
+                source.write_bytes(raw.encode())
+                actual_dataset, copies = protect_classify.copies(cache, revision)
+                self.assertEqual(actual_dataset, dataset)
+                self.assertEqual(copies, [{'path': f'{folder}/{revision}.xml', 'identity': '1234',
+                                          'source_sha256': hashlib.sha256(raw.encode()).hexdigest()}])
 
 
 if __name__ == '__main__':
