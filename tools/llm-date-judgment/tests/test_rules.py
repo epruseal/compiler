@@ -425,7 +425,7 @@ class RunnerFixes(Env):
         os.environ['FAKE_MODE'] = 'ok'
         code, lines = self.run_report('--retry-failed', max_calls=2)
         self.assertEqual((lines[-1]['calls'], lines[-1]['stopped']), (2, 'max-calls'))
-        self.assertEqual(self.failure_file(), {'counts': {}, 'last_stop': [], 'forgiven': [], 'errors': {}})
+        self.assertEqual(self.failure_file(), {'counts': {}, 'last_stop': [], 'forgiven': [], 'errors': {}, 'open_streak': []})
         code, lines = self.run_report()
         # The three targets the retry did not reach and the good target, which also failed in the fourth run.
         self.assertEqual((lines[-1]['calls'], lines[-1]['skipped_failed']), (4, 0))
@@ -467,7 +467,7 @@ class RunnerFixes(Env):
         self.assertEqual(len(self.failure_file()['forgiven']), 5)
         os.environ.pop('FAKE_BAD_FAIL')
         self.run_report('--retry-failed', max_calls=2)
-        self.assertEqual(self.failure_file(), {'counts': {}, 'last_stop': [], 'forgiven': [], 'errors': {}})
+        self.assertEqual(self.failure_file(), {'counts': {}, 'last_stop': [], 'forgiven': [], 'errors': {}, 'open_streak': []})
 
     def test_failed_entry_takes_a_new_failure_count(self):
         """After a retry, a new cycle ends with failures 4 and the same error: the failed entry takes 4.

@@ -7,7 +7,8 @@ Usage:
 
 run   resolves each gold case to the compiler-selected source file (ordinance history copy first),
       finds the next revision's promulgation date from the full-cache index, and judges each case
-      once per model. A case with an entry.json is skipped, so a stopped run resumes. Every call
+      once per model. A case whose entry.json is a successful call of the current prompt on the same
+      source bytes is skipped, so a stopped run resumes; another entry is kept under .abandoned. Every call
       is appended to the call log; the run stops before the total reaches the cap.
 score compares each entry with the gold expectation and writes score.json and score.md.
 """
@@ -71,6 +72,22 @@ def next_promulgation(index, dataset, identity, prom_raw):
     return f'{p[:4]}-{p[4:6]}-{p[6:]}'
 
 
+def reusable(path, current_version, source_sha256):
+    """True when a stored entry is a successful call of the current prompt on the same source bytes.
+    An entry that does not load or has the wrong shape is not reused; the caller keeps it under .abandoned."""
+    try:
+        done = json.loads(path.read_text(encoding='utf-8'))
+    except (OSError, ValueError):
+        return False
+    if not isinstance(done, dict):
+        return False
+    call = done.get('call') if isinstance(done.get('call'), dict) else {}
+    key = done.get('key') if isinstance(done.get('key'), dict) else {}
+    failed = call.get('exit') != 0 or call.get('is_error') or not done.get('judgment')
+    return (done.get('prompt_version') == current_version and not failed
+            and key.get('source_sha256') == source_sha256 and not judge.ledger_mod.has_api_policy(done))
+
+
 def run(models, index_path, out, cap, spec=None):
     gold = json.loads(Path(spec).read_text(encoding='utf-8'))
     index = load_index(index_path)
@@ -94,11 +111,8 @@ def run(models, index_path, out, cap, spec=None):
                 continue
             case = item['case']
             target = out / model / f'{case["dataset"]}-{case["revision"]}'
-            if (target / 'entry.json').exists():
-                done = json.loads((target / 'entry.json').read_text(encoding='utf-8'))
-                failed = (done.get('call') or {}).get('exit') != 0 or (done.get('call') or {}).get('is_error') or not done.get('judgment')
-                if done.get('prompt_version') == current_version and not failed and not judge.ledger_mod.has_api_policy(done):
-                    continue
+            if (target / 'entry.json').exists() and reusable(target / 'entry.json', current_version, item['sha256']):
+                continue
             if target.exists():
                 (target.parent / (target.name + '.abandoned')).mkdir(parents=True, exist_ok=True)
                 target.rename(target.parent / (target.name + '.abandoned') / str(len(list((target.parent / (target.name + '.abandoned')).iterdir()))))
