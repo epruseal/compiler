@@ -584,10 +584,10 @@ mod proviso_main_date_tests {
         let got = found(&plan, "800005");
         assert_eq!(date(got), ("confirmed", Some("2011-04-15")), "{:?}", got.date_evidence);
         // The line of compiler#5 already holds the proviso sentence, so it stays (design-v5 5.3,
-        // dedup rule; 669104 and 1138933 have the same form).
+        // dedup rule). Since compiler#35 the line has no full stop of the removed sentence.
         assert_eq!(
             timing(got),
-            json!([". 다만, 제3조의 개정규정은 2011년 7월 1일부터 시행한다."])
+            json!(["다만, 제3조의 개정규정은 2011년 7월 1일부터 시행한다."])
         );
         assert!(decided(got));
     }
@@ -783,6 +783,7 @@ mod proviso_main_date_tests {
         let mut lines = vec!["제7조제2항은 2011년 1월 1일부터 적용한다".to_owned()];
         r2_merge(&mut lines, &["단 제7조제2항은 2011년 1월 1일부터 적용한다.".to_owned()]);
         assert_eq!(lines, ["단 제7조제2항은 2011년 1월 1일부터 적용한다."]);
+        // The line form before compiler#35; the merge rule keeps the line that holds the sentence.
         let mut lines = vec!["제1조(시행일) . 단, 제5조는 2009년 7월 1일부터 시행한다.".to_owned()];
         r2_merge(&mut lines, &["단, 제5조는 2009년 7월 1일부터 시행한다.".to_owned()]);
         assert_eq!(lines, ["제1조(시행일) . 단, 제5조는 2009년 7월 1일부터 시행한다."]);
@@ -1187,5 +1188,26 @@ mod proviso_main_date_tests {
         let one = ordinance("800222", "20110415", "일부개정", &own_last("이 조례는 공포한 날부터 시행한다. <단서생략>"));
         kept(std::slice::from_ref(&one), None, "800222");
         assert_eq!(date(&without_rule2(&one, None)).0, "confirmed");
+    }
+
+    #[test]
+    fn t29_a_timing_line_keeps_only_the_sentence_after_the_main_sentence() {
+        // compiler#35 (MST 669104, 1138933): the heading and the full stop of the removed main
+        // sentence do not stay in the line.
+        let proviso = "단, 제4조제1호 및 제2호에 대하여는 2011.7.1부터 시행한다.";
+        let own = format!("제1조(시행일) 이 조례는 공포한 날로부터 시행한다. {proviso}\n제2조(다른 조례의 개정) 생략");
+        let one = ordinance("800229", "20110415", "일부개정", &own_last(&own));
+        let plan = build(std::slice::from_ref(&one), true, None);
+        let got = found(&plan, "800229");
+        assert_eq!(date(got), ("confirmed", Some("2011-04-15")), "{:?}", got.date_evidence);
+        assert_eq!(timing(got), json!([proviso]));
+        assert!(decided(got));
+        // A sentence that is no proviso gets the same cut without rule 2.
+        let sentence = "제3조는 2011년 7월 1일부터 적용한다.";
+        let own = format!("제1조(시행일) 이 조례는 공포한 날부터 시행한다. {sentence}");
+        let one = ordinance("800230", "20110415", "일부개정", &own_last(&own));
+        let got = without_rule2(&one, None);
+        assert_eq!(date(&got), ("confirmed", Some("2011-04-15")), "{:?}", got.date_evidence);
+        assert_eq!(timing(&got), json!([sentence]));
     }
 }
