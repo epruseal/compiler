@@ -580,14 +580,14 @@ mod own_addendum_tests {
     use crate::llm_ledger::LlmLedger;
 
     /// The publication date of the rule 1 revision of most tests and its rule 1 date.
-    const PUBLICATION: &str = "20070620";
+    pub(super) const PUBLICATION: &str = "20070620";
     const RULE1: &str = "2007-07-11";
     /// The 804765 form: an unlabeled first section and four labeled sections.
-    const LABELS: [&str; 5] = ["", "'95. 9. 11", "'96. 1. 24", "'96. 10. 7", "'98. 8. 31"];
+    pub(super) const LABELS: [&str; 5] = ["", "'95. 9. 11", "'96. 1. 24", "'96. 10. 7", "'98. 8. 31"];
     const PLAIN: &str = "부 칙\n이 규칙은 공포한 날부터 시행한다.\n";
 
     /// An ordinance rule of identity 1 with the given parts inside `<LawService>`.
-    fn rule(revision: &str, promulgation: &str, enforcement: &str, parts: &str) -> SourceRevision {
+    pub(super) fn rule(revision: &str, promulgation: &str, enforcement: &str, parts: &str) -> SourceRevision {
         SourceRevision {
             identity: "1".to_owned(),
             revision: revision.to_owned(),
@@ -611,14 +611,14 @@ mod own_addendum_tests {
     }
 
     /// One addendum element as in 804765: one sibling date and number, no unit.
-    fn addendum(promulgation: &str, number: &str, text: &str) -> String {
+    pub(super) fn addendum(promulgation: &str, number: &str, text: &str) -> String {
         format!(
             "<부칙><부칙공포일자>{promulgation}</부칙공포일자><부칙공포번호>{number}</부칙공포번호><부칙내용><![CDATA[{text}]]></부칙내용></부칙>"
         )
     }
 
     /// Addendum text: an empty item is the unlabeled first section, any other item a label.
-    fn sections(labels: &[&str]) -> String {
+    pub(super) fn sections(labels: &[&str]) -> String {
         labels
             .iter()
             .map(|label| match *label {
@@ -628,7 +628,7 @@ mod own_addendum_tests {
             .collect()
     }
 
-    fn cumulative(revision: &str, promulgation: &str, labels: &[&str]) -> SourceRevision {
+    pub(super) fn cumulative(revision: &str, promulgation: &str, labels: &[&str]) -> SourceRevision {
         rule(
             revision,
             promulgation,
@@ -638,7 +638,7 @@ mod own_addendum_tests {
     }
 
     /// A revision with its own plain addendum; `enforcement` is the source enforcement date.
-    fn plain(revision: &str, promulgation: &str, enforcement: &str) -> SourceRevision {
+    pub(super) fn plain(revision: &str, promulgation: &str, enforcement: &str) -> SourceRevision {
         rule(
             revision,
             promulgation,
@@ -647,7 +647,7 @@ mod own_addendum_tests {
         )
     }
 
-    fn previous() -> SourceRevision {
+    pub(super) fn previous() -> SourceRevision {
         plain("100", "20000101", "99991231")
     }
 
@@ -663,13 +663,15 @@ mod own_addendum_tests {
             true,
             None,
             &excluded,
+            &BTreeSet::new(),
         )
         .unwrap()
     }
 
     fn checked(sources: &[SourceRevision]) -> DatePlan {
-        DatePlan::from_sources_replay_checked(
+        DatePlan::from_sources_checked(
             "ordinances",
+            true,
             || Ok(sources.to_vec().into_iter().map(Ok)),
             true,
             None,
@@ -679,8 +681,9 @@ mod own_addendum_tests {
 
     /// As `checked`, with the source XML dropped as in the operating build (`keep_xml` false).
     fn checked_without_xml(sources: &[SourceRevision]) -> DatePlan {
-        DatePlan::from_sources_replay_checked(
+        DatePlan::from_sources_checked(
             "ordinances",
+            true,
             || Ok(sources.to_vec().into_iter().map(Ok)),
             false,
             None,
@@ -797,8 +800,9 @@ mod own_addendum_tests {
     }
 
     fn checked_with(sources: &[SourceRevision], ledger: &LlmLedger) -> DatePlan {
-        DatePlan::from_sources_replay_checked(
+        DatePlan::from_sources_checked(
             "ordinances",
+            true,
             || Ok(sources.to_vec().into_iter().map(Ok)),
             true,
             Some(ledger),
@@ -1001,6 +1005,7 @@ mod own_addendum_tests {
             sources.to_vec().into_iter().map(Ok),
             true,
             Some(&ledger),
+            &BTreeSet::new(),
             &BTreeSet::new(),
         )
         .unwrap();

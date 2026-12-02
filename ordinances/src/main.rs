@@ -183,8 +183,9 @@ fn run(cli: Cli) -> Result<()> {
             .as_deref()
             .map(|ops| LlmLedger::read(ops, "ordinances"))
             .transpose()?;
-        let mut dates = DatePlan::from_sources_replay_checked(
+        let mut dates = DatePlan::from_sources_checked(
             "ordinances",
+            true,
             || date_sources(&cli.cache_dir, cli.limit),
             false,
             ledger.as_ref(),
@@ -222,11 +223,12 @@ fn run(cli: Cli) -> Result<()> {
         }
         let entries = render_ordinance_entries(&cli.cache_dir, cli.limit)?;
         let destination = DatePlan::check_destination(&cli.output, None, false)?;
-        let dates = DatePlan::from_sources(
+        let dates = DatePlan::from_sources_checked(
             "ordinances",
             false,
-            date_sources(&cli.cache_dir, cli.limit)?,
+            || date_sources(&cli.cache_dir, cli.limit),
             false,
+            None,
         )?;
         // The old index goes only after the tree is written, so a failed write keeps it.
         write_tree(&entries, &cli.output)?;
@@ -268,8 +270,13 @@ fn compile_bare_repo_with_manifest(
         );
     }
     let destination = DatePlan::check_destination(output, manifest, false)?;
-    let mut dates =
-        DatePlan::from_sources("ordinances", false, date_sources(cache_dir, limit)?, false)?;
+    let mut dates = DatePlan::from_sources_checked(
+        "ordinances",
+        false,
+        || date_sources(cache_dir, limit),
+        false,
+        None,
+    )?;
 
     let mut repo = BareRepoWriter::create(output)?;
     repo.commit_static(
