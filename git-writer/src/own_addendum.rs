@@ -495,9 +495,7 @@ impl DatePlan {
                     && own_compact
                         .as_ref()
                         .is_some_and(|own| dates.iter().all(|date| *date < own.as_str()))
-                    && numbers
-                        .iter()
-                        .all(|number| Some(*number) != own_number);
+                    && numbers.iter().all(|number| Some(*number) != own_number);
                 if !e1 && !e3 {
                     reasons.insert("label-not-before-previous".to_owned());
                 }
@@ -1282,7 +1280,11 @@ mod own_addendum_tests {
             ),
         ];
         let plan = checked(&sources);
-        assert!(reasons(&plan, "200").is_empty(), "{:?}", reasons(&plan, "200"));
+        assert!(
+            reasons(&plan, "200").is_empty(),
+            "{:?}",
+            reasons(&plan, "200")
+        );
         let found = found(&plan, "200");
         assert_eq!(
             (found.status.as_str(), found.enforcement_date.as_deref()),
@@ -1354,6 +1356,30 @@ mod own_addendum_tests {
         assert_eq!(
             found(&plan, "200").own_addendum.as_ref().unwrap()["candidate"],
             false
+        );
+    }
+
+    #[test]
+    fn t11_cumulative_sections_and_an_addendum_from_the_amendment_text() {
+        // The source addendum holds two labeled sections without an effective sentence, so the
+        // parser takes the addendum from the amendment reasons. The facts read the source sections.
+        let text = "부 칙 ('95. 9. 11) ①(생략)\n부 칙 ('96. 1. 24) ①(생략)\n";
+        let parts = format!(
+            "<조문></조문>{}<제개정이유><제개정이유내용>\n<![CDATA[부 칙]]>\n<![CDATA[이 규칙은 공포한 날부터 시행한다.]]>\n</제개정이유내용></제개정이유>",
+            addendum(PUBLICATION, "200", text)
+        );
+        let plan = checked(&[previous(), rule("200", PUBLICATION, "99991231", &parts)]);
+        assert!(!applied(&plan, "200"));
+        assert_eq!(
+            found(&plan, "200").own_addendum.as_ref().unwrap()["candidate"],
+            true
+        );
+        let found = reasons(&plan, "200");
+        assert!(
+            found
+                .iter()
+                .any(|item| item == "addenda-from-amendment-text"),
+            "{found:?}"
         );
     }
 
