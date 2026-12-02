@@ -4879,8 +4879,7 @@ fn plain_promulgation_clause(body: &str, subject: &str) -> Option<Vec<String>> {
     (count > 0).then(|| {
         let mut lines: Vec<String> = body
             .lines()
-            .map(|line| clause.replace_all(line, "").trim().to_owned())
-            .filter(|line| line.contains("시행한다") || line.contains("적용한다"))
+            .filter_map(|line| timing_line(clause, line))
             .collect();
         if !spans.is_empty() {
             let sentences: Vec<String> = spans
@@ -4892,6 +4891,28 @@ fn plain_promulgation_clause(body: &str, subject: &str) -> Option<Vec<String>> {
         }
         lines
     })
+}
+
+/// The separate application timing text of one addendum line (compiler#35), or nothing.
+///
+/// The line loses the sentences of `clause`. Each piece around a removed sentence is kept
+/// only when it holds "시행한다" or "적용한다". So a heading before the sentence ("제1조(시행일)")
+/// and the full stop after it do not stay with the next sentence. A piece after a removed
+/// sentence loses the full stops and spaces at its start. A line without a sentence of
+/// `clause` keeps its old form.
+fn timing_line(clause: &Regex, line: &str) -> Option<String> {
+    let pieces: Vec<&str> = clause
+        .split(line)
+        .enumerate()
+        .map(|(index, piece)| match index {
+            0 => piece.trim(),
+            _ => piece
+                .trim_start_matches(|ch: char| ch.is_whitespace() || ch == '.')
+                .trim_end(),
+        })
+        .filter(|piece| piece.contains("시행한다") || piece.contains("적용한다"))
+        .collect();
+    (!pieces.is_empty()).then(|| pieces.join(" "))
 }
 
 /// The separate application timing sentences that mark an occurrence (compiler#5): the
