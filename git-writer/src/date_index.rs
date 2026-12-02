@@ -9385,12 +9385,16 @@ impl DatePlan {
         if manifest.get("current_snapshot_applied").is_none() {
             manifest["current_snapshot_applied"] = json!(false);
         }
-        manifest["final_state_deletions_marked"] = json!(admrule_default);
-        manifest["current_snapshot_policy"] = json!(if admrule_default {
-            "applied_when_available"
-        } else {
-            "not_applicable"
-        });
+        if manifest.get("final_state_deletions_marked").is_none() {
+            manifest["final_state_deletions_marked"] = json!(admrule_default);
+        }
+        if manifest.get("current_snapshot_policy").is_none() {
+            manifest["current_snapshot_policy"] = json!(if admrule_default {
+                "applied_when_available"
+            } else {
+                "not_applicable"
+            });
+        }
         manifest["output_kind"] = json!(if output.is_some() { "bare" } else { "tree" });
         manifest["date_policy"] = json!({
             "git_timestamp_floor": "1970-01-01T12:00:00+09:00",

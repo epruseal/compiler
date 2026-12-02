@@ -520,7 +520,7 @@ fn render_law(
                             if stripped.is_empty() {
                                 None
                             } else {
-                                let indent = line.len() - stripped.len();
+                                let indent = line[..line.len() - stripped.len()].chars().count();
                                 (indent > 0).then_some(indent)
                             }
                         })
@@ -534,7 +534,8 @@ fn render_law(
                                 if stripped.is_empty() {
                                     String::new()
                                 } else {
-                                    let indent = line.len() - stripped.len();
+                                    let indent =
+                                        line[..line.len() - stripped.len()].chars().count();
                                     let new_indent = indent.saturating_sub(min_indent);
                                     format!("{}{}", " ".repeat(new_indent), stripped)
                                 }
@@ -810,12 +811,13 @@ mod tests {
                 }],
             }],
             addenda: vec![Addendum {
-                content: String::from("    부칙 본문"),
+                content: String::from("    부칙 본문\n  조항\n  　계산식"),
             }],
             attachments: Vec::new(),
         };
 
         let markdown = String::from_utf8(law_to_markdown(&detail).unwrap()).unwrap();
+        assert!(markdown.contains("부칙 본문\n조항\n 계산식"));
         assert!(markdown.contains("##### 제1조 (정의)"));
         assert!(markdown.contains("  1\\. 첫 호"));
         assert!(markdown.contains("    가\\. 첫 목"));
@@ -1077,10 +1079,10 @@ mod tests {
                 ..LawMetadata::default()
             },
             attachments: vec![Attachment {
-                bylaw_no: String::from("0001"),
+                bylaw_no: String::from("0008"),
                 branch_no: String::from("00"),
                 kind: String::from("별표"),
-                title: String::from("수수료"),
+                title: String::from("수수료\n 확인 방법"),
                 file_link: String::from("https://www.law.go.kr/LSW/flDownload.do?flSeq=1"),
                 pdf_link: String::from("https://www.law.go.kr/LSW/flDownload.do?flSeq=2"),
             }],
@@ -1088,7 +1090,8 @@ mod tests {
         };
 
         let markdown = String::from_utf8(law_to_markdown(&detail).unwrap()).unwrap();
-        assert!(markdown.contains("첨부파일:\n- 별표번호: '0001'"));
+        assert!(markdown.contains("첨부파일:\n- 별표번호: '0008'"));
+        assert!(markdown.contains("  제목: |-\n    수수료\n     확인 방법\n"));
         assert!(markdown.contains("파일링크: https://www.law.go.kr/LSW/flDownload.do?flSeq=1"));
         assert!(markdown.contains("PDF링크: https://www.law.go.kr/LSW/flDownload.do?flSeq=2"));
     }

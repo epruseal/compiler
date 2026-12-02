@@ -69,6 +69,14 @@ fn enforcement_needs_a_manifest_bare_output_and_a_new_destination() {
     assert!(!output.exists());
 }
 
+fn write_snapshot(cache: &std::path::Path) {
+    fs::write(
+        cache.join("current_snapshot.json"),
+        r#"{"schema_version":1,"observed_on":"2025-01-01","rules":{"ABC":"123"}}"#,
+    )
+    .unwrap();
+}
+
 const RULE_XML: &str = "<AdmRulService><행정규칙ID>ABC</행정규칙ID><행정규칙일련번호>123</행정규칙일련번호>\
     <행정규칙명>시험 지침</행정규칙명><행정규칙종류>고시</행정규칙종류><소관부처명>행정안전부</소관부처명>\
     <발령번호>제1호</발령번호><발령일자>20240504</발령일자><시행일자>20240505</시행일자>\
@@ -149,6 +157,11 @@ fn enforcement_counts_source_occurrences_without_running_snapshot() {
     assert_eq!(default_index["entries_total"], 3);
     assert!(default_index.get("entries_total_basis").is_none());
     assert_eq!(default_index["current_snapshot_applied"], true);
+    assert_eq!(default_index["final_state_deletions_marked"], false);
+    assert_eq!(
+        default_index["current_snapshot_policy"],
+        "required_for_full_build"
+    );
     let enforcement = temp.path().join("enforcement.git");
     let manifest = temp.path().join("enforcement.json");
     let result = run(
@@ -221,6 +234,7 @@ fn enforcement_publication_refuses_collisions_and_records_the_semantic_fields() 
     );
     assert_eq!(index["final_state_deletions_marked"], false);
     assert_eq!(index["current_snapshot_applied"], false);
+    write_snapshot(&cache);
     let default_manifest = temp.path().join("default.json");
     let default = run(
         &[&cache, &temp.path().join("default.git"), &default_manifest],
@@ -234,8 +248,10 @@ fn enforcement_publication_refuses_collisions_and_records_the_semantic_fields() 
         old["date_policy"]["clamped_dates_keep_original_order"],
         false
     );
-    assert_eq!(old["final_state_deletions_marked"], true);
-    // No snapshot file: the default build applies nothing.
+    // Upstream replaces the final deletion pass with the selected current tree.
+    assert_eq!(old["final_state_deletions_marked"], false);
+    assert_eq!(old["current_snapshot_policy"], "required_for_full_build");
+    // The selected revision already matches the history tree.
     assert_eq!(old["current_snapshot_applied"], false);
 }
 
@@ -245,6 +261,7 @@ fn cache_with_archived_copy(temp: &std::path::Path, archived: &str) -> std::path
     fs::create_dir_all(cache.join("retired")).unwrap();
     fs::write(cache.join("123.xml"), RULE_XML).unwrap();
     fs::write(cache.join("retired/123.xml"), archived).unwrap();
+    write_snapshot(&cache);
     cache
 }
 
@@ -259,6 +276,7 @@ fn an_unparsable_archived_copy_with_an_active_namesake_is_left_out_and_reported(
     let clean = temp.path().join("clean");
     fs::create_dir_all(&clean).unwrap();
     fs::write(clean.join("123.xml"), RULE_XML).unwrap();
+    write_snapshot(&clean);
     // Default build: the original build never read the archived namesake, so it succeeds,
     // writes the same repository and reports the copy inside the index object.
     let with_copy = temp.path().join("with.git");
@@ -368,6 +386,25 @@ fn the_plain_validate_manifest_keeps_its_original_shape() {
     let written = read_json(&manifest);
     assert!(written.get("date_index").is_none());
     assert!(written.get("unparsable").is_none());
+}
+
+#[test]
+fn a_bare_probe_ignores_the_snapshot_and_reports_its_policy() {
+    let temp = tempfile::tempdir().unwrap();
+    let cache = temp.path().join("cache");
+    fs::create_dir(&cache).unwrap();
+    fs::write(cache.join("123.xml"), RULE_XML).unwrap();
+    fs::write(cache.join("current_snapshot.json"), "{invalid").unwrap();
+    let manifest = temp.path().join("probe.json");
+    let built = run(
+        &[&cache, &temp.path().join("probe.git"), &manifest],
+        &["--limit", "1"],
+    );
+    assert!(built.status.success(), "{}", stderr(&built));
+    let index = read_json(&manifest);
+    assert_eq!(index["current_snapshot_applied"], false);
+    assert_eq!(index["final_state_deletions_marked"], false);
+    assert_eq!(index["current_snapshot_policy"], "ignored_for_probe");
 }
 
 #[test]

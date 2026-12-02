@@ -23,6 +23,7 @@ use unicode_normalization::UnicodeNormalization;
 
 const REPOSITORY_README: &[u8] = include_bytes!("../assets/README.md");
 const ORGANIZATION_AUTHORITY_YAML: &str = include_str!("../assets/organization_authority.yaml");
+const CURRENT_TREE_MESSAGE: &str = "build(admrules): 현행 트리 생성";
 static ORGANIZATION_AUTHORITY: OnceLock<OrganizationAuthority> = OnceLock::new();
 
 /// Selects the date used for repository history.
@@ -284,7 +285,13 @@ fn run(cli: Cli) -> Result<()> {
             None,
             "",
             &destination,
-            serde_json::json!({"schema_version":1,"head_commit_sha":"", "current_snapshot_applied":snapshot_applied}),
+            serde_json::json!({
+                "schema_version":1,
+                "head_commit_sha":"",
+                "current_snapshot_applied":snapshot_applied,
+                "final_state_deletions_marked":false,
+                "current_snapshot_policy":if cli.limit.is_some() { "ignored_for_probe" } else { "applied_when_available" },
+            }),
         )
     } else {
         compile_bare_repo_with_manifest(
@@ -326,6 +333,10 @@ fn compile_bare_repo_with_manifest(
     )?;
     record_skipped(&mut dates, &skipped);
 
+    ensure!(
+        limit.is_some() || cache_dir.join("current_snapshot.json").is_file(),
+        "full Git rebuild requires current_snapshot.json; run admrules.fetch_cache first"
+    );
     let mut repo = BareRepoWriter::create(output)?;
     repo.commit_static(
         &RepoPathBuf::root_file("README.md"),
@@ -333,15 +344,15 @@ fn compile_bare_repo_with_manifest(
         "initial commit",
         INITIAL_COMMIT_EPOCH,
     )?;
-    for entry in &entries {
+    let projection_start = entries.partition_point(|entry| !entry.snapshot);
+    for entry in &entries[..projection_start] {
         if entry.delete_only {
-            if let Some(previous_path) = &entry.previous_path {
-                repo.commit_bot_deletions(
-                    &[RepoPathBuf::file(previous_path)],
-                    &entry.message,
-                    GitTimestampKst::from_epoch(entry.timestamp),
-                )?;
-            }
+            let paths: Vec<_> = entry.previous_path.iter().map(RepoPathBuf::file).collect();
+            repo.commit_bot_deletions(
+                &paths,
+                &entry.message,
+                GitTimestampKst::from_epoch(entry.timestamp),
+            )?;
             continue;
         }
         let (blob_sha, compressed_blob) = precompute_blob(&entry.content);
@@ -364,13 +375,25 @@ fn compile_bare_repo_with_manifest(
             )?;
         }
         dates.record_body(&entry.path, &entry.content, repo.head_commit().unwrap());
-        if entry.delete_after_write {
-            repo.commit_bot_deletions(
-                &[RepoPathBuf::file(&entry.path)],
-                entry.deletion_message.as_deref().unwrap_or(&entry.message),
-                GitTimestampKst::from_epoch(entry.timestamp),
-            )?;
-        }
+    }
+    let projection = &entries[projection_start..];
+    if let Some(first) = projection.first() {
+        let removals: Vec<_> = projection
+            .iter()
+            .filter_map(|entry| entry.previous_path.as_deref())
+            .map(RepoPathBuf::file)
+            .collect();
+        let files: Vec<_> = projection
+            .iter()
+            .filter(|entry| !entry.delete_only)
+            .map(|entry| (RepoPathBuf::file(&entry.path), entry.content.as_slice()))
+            .collect();
+        repo.commit_bot_tree_changes(
+            &files,
+            &removals,
+            CURRENT_TREE_MESSAGE,
+            GitTimestampKst::from_epoch(first.timestamp),
+        )?;
     }
     let head_sha = repo.finish()?;
     let head = hex(&head_sha);
@@ -381,8 +404,15 @@ fn compile_bare_repo_with_manifest(
         entries_total: entries.len(),
     })?;
     manifest["current_snapshot_applied"] = snapshot_applied.into();
+    manifest["final_state_deletions_marked"] = false.into();
+    manifest["current_snapshot_policy"] = if limit.is_some() {
+        "ignored_for_probe"
+    } else {
+        "required_for_full_build"
+    }
+    .into();
     dates.publish(Some(output), &head, &destination, manifest)?;
-    eprintln!("committed {} admrule revisions", entries.len());
+    eprintln!("committed {projection_start} admrule revisions");
     Ok(())
 }
 
@@ -520,11 +550,9 @@ struct ImportEntry {
     previous_path: Option<String>,
     identity: String,
     delete_only: bool,
-    delete_after_write: bool,
+    snapshot: bool,
     content: Vec<u8>,
     message: String,
-    deletion_message: Option<String>,
-    current_status: String,
     timestamp: i64,
     sort_date: String,
     sort_id: u64,
@@ -596,11 +624,9 @@ fn render_admrule_entries_with_snapshot(
             previous_path: None,
             identity: rule.identity().to_string(),
             delete_only: rule.is_repeal(),
-            delete_after_write: false,
+            snapshot: false,
             content: render_markdown(&rule).into_bytes(),
             message: admrule_commit_message(&rule),
-            deletion_message: Some(non_current_deletion_message(&rule)),
-            current_status: rule.current_status.clone(),
             timestamp: commit_timestamp(&rule.issue_date_raw)?,
             sort_date: compact_date_or_epoch(&rule.issue_date_raw),
             sort_id: rule.serial.parse::<u64>().unwrap_or(u64::MAX),
@@ -612,7 +638,6 @@ fn render_admrule_entries_with_snapshot(
             .then_with(|| a.sort_id.cmp(&b.sort_id))
             .then_with(|| a.path.cmp(&b.path))
     });
-    mark_final_state_deletions(&mut entries);
     let before_snapshot = entries.len();
     if limit.is_none() {
         append_current_snapshot(cache_dir, &mut entries)?;
@@ -668,7 +693,7 @@ fn append_current_snapshot(cache_dir: &Path, entries: &mut Vec<ImportEntry>) -> 
     let timestamp = commit_timestamp(&snapshot.observed_on)?;
     let mut current = BTreeMap::new();
     for entry in entries.iter() {
-        if entry.delete_only || entry.delete_after_write {
+        if entry.delete_only {
             current.remove(&entry.identity);
         } else {
             current.insert(entry.identity.clone(), entry.clone());
@@ -716,32 +741,27 @@ fn append_current_snapshot(cache_dir: &Path, entries: &mut Vec<ImportEntry>) -> 
                 previous_path: None,
                 identity: identity.clone(),
                 delete_only: false,
-                delete_after_write: false,
+                snapshot: true,
                 content: render_markdown(&rule).into_bytes(),
-                message: format!(
-                    "현행 스냅샷: {}\n\n행정규칙일련번호: {}\n행정규칙ID: {}",
-                    rule.name, serial, identity
-                ),
-                deletion_message: None,
-                current_status: rule.current_status.clone(),
+                message: CURRENT_TREE_MESSAGE.to_string(),
                 timestamp,
                 sort_date: compact_date_or_epoch(&snapshot.observed_on),
                 sort_id: serial.parse().unwrap_or(u64::MAX),
             },
         );
     }
-    for (identity, mut entry) in current
+    for mut entry in current
         .iter()
         .filter(|(id, entry)| {
             desired
                 .get(*id)
                 .is_none_or(|wanted| wanted.path != entry.path)
         })
-        .map(|(id, entry)| (id, entry.clone()))
+        .map(|(_, entry)| entry.clone())
     {
         entry.delete_only = true;
+        entry.snapshot = true;
         entry.timestamp = timestamp;
-        entry.message = format!("현행 스냅샷 제외: {identity}\n\n행정규칙ID: {identity}");
         entries.push(entry);
     }
     for (identity, entry) in desired {
@@ -756,19 +776,6 @@ fn append_current_snapshot(cache_dir: &Path, entries: &mut Vec<ImportEntry>) -> 
     Ok(())
 }
 
-fn mark_final_state_deletions(entries: &mut [ImportEntry]) {
-    let mut latest_by_identity = BTreeMap::new();
-    for (index, entry) in entries.iter().enumerate() {
-        latest_by_identity.insert(entry.identity.clone(), index);
-    }
-    for index in latest_by_identity.into_values() {
-        let entry = &mut entries[index];
-        if !entry.delete_only && entry.current_status.trim().eq_ignore_ascii_case("N") {
-            entry.delete_after_write = true;
-        }
-    }
-}
-
 fn assign_previous_paths(entries: &mut [ImportEntry]) {
     let mut latest_paths = BTreeMap::new();
     for entry in entries {
@@ -780,9 +787,6 @@ fn assign_previous_paths(entries: &mut [ImportEntry]) {
                 && previous_path != entry.path
             {
                 entry.previous_path = Some(previous_path);
-            }
-            if entry.delete_after_write {
-                latest_paths.remove(&entry.identity);
             }
         }
     }
@@ -800,13 +804,6 @@ fn admrule_commit_message(rule: &Admrule) -> String {
         rule.issue_no,
         rule.serial,
         rule.rule_id
-    )
-}
-
-fn non_current_deletion_message(rule: &Admrule) -> String {
-    format!(
-        "비현행 제외: {} ({})\n\n행정규칙일련번호: {}\n행정규칙ID: {}\n비현행 제외 행정규칙일련번호: {}",
-        rule.name, rule.issue_no, rule.serial, rule.rule_id, rule.serial
     )
 }
 
@@ -887,10 +884,6 @@ fn write_tree(entries: &[ImportEntry], output: &Path) -> Result<()> {
             fs::create_dir_all(parent)?;
         }
         fs::write(&target, &entry.content)?;
-        if entry.delete_after_write {
-            fs::remove_file(&target)
-                .with_context(|| format!("failed to remove {}", target.display()))?;
-        }
     }
     eprintln!("written {} admrule markdown files", entries.len());
     Ok(())
@@ -2676,7 +2669,7 @@ mod tests {
         )
         .unwrap();
         let repo = temp.path().join("out.git");
-        compile_bare_repo(&cache, &repo, None).unwrap();
+        compile_bare_repo(&cache, &repo, Some(3)).unwrap();
         git_ok(&repo, ["fsck", "--full"]);
         assert_eq!(git_stdout(&repo, ["rev-list", "--count", "--all"]), "2");
         assert_eq!(
@@ -2717,7 +2710,7 @@ mod tests {
         .unwrap();
         let repo = temp.path().join("out.git");
 
-        compile_bare_repo(&cache, &repo, None).unwrap();
+        compile_bare_repo(&cache, &repo, Some(3)).unwrap();
 
         git_ok(&repo, ["fsck", "--full"]);
         assert_eq!(git_stdout(&repo, ["rev-list", "--count", "--all"]), "3");
@@ -2732,6 +2725,11 @@ mod tests {
         let cache = temp.path().join("cache");
         fs::create_dir(&cache).unwrap();
         fs::write(
+            cache.join("50.xml"),
+            "<AdmRulService><행정규칙일련번호>50</행정규칙일련번호><행정규칙ID>DEF</행정규칙ID><행정규칙명>폐지만 있는 고시</행정규칙명><행정규칙종류>고시</행정규칙종류><발령일자>20230101</발령일자><제개정구분코드>200404</제개정구분코드></AdmRulService>",
+        )
+        .unwrap();
+        fs::write(
             cache.join("100.xml"),
             "<AdmRulService><행정규칙일련번호>100</행정규칙일련번호><행정규칙ID>ABC</행정규칙ID><행정규칙명>폐지 대상 고시</행정규칙명><행정규칙종류>고시</행정규칙종류><소관부처명>행정안전부</소관부처명><발령번호>1</발령번호><발령일자>20240101</발령일자><조문내용>이전 본문</조문내용></AdmRulService>",
         )
@@ -2743,10 +2741,14 @@ mod tests {
         .unwrap();
         let repo = temp.path().join("out.git");
 
-        compile_bare_repo(&cache, &repo, None).unwrap();
+        compile_bare_repo(&cache, &repo, Some(3)).unwrap();
 
         git_ok(&repo, ["fsck", "--full"]);
-        assert_eq!(git_stdout(&repo, ["rev-list", "--count", "--all"]), "3");
+        assert_eq!(git_stdout(&repo, ["rev-list", "--count", "--all"]), "4");
+        assert!(
+            git_stdout(&repo, ["log", "--format=%B", "--grep=행정규칙일련번호: 50"])
+                .contains("행정규칙ID: DEF")
+        );
         let files = git_stdout(&repo, ["ls-tree", "-r", "--name-only", "HEAD"]);
         assert!(!files.contains("행정안전부/_본부/고시/폐지 대상 고시/본문.md"));
         let previous_body = git_stdout(
@@ -2785,7 +2787,7 @@ mod tests {
         .unwrap();
         let repo = temp.path().join("out.git");
 
-        compile_bare_repo(&cache, &repo, None).unwrap();
+        compile_bare_repo(&cache, &repo, Some(3)).unwrap();
 
         git_ok(&repo, ["fsck", "--full"]);
         assert_eq!(git_stdout(&repo, ["rev-list", "--count", "--all"]), "3");
@@ -2800,7 +2802,7 @@ mod tests {
     }
 
     #[test]
-    fn bare_repo_deletes_rule_when_latest_revision_is_non_current() {
+    fn history_probe_keeps_non_current_publication_and_full_git_build_requires_selection() {
         let temp = tempfile::tempdir().unwrap();
         let cache = temp.path().join("cache");
         fs::create_dir(&cache).unwrap();
@@ -2816,29 +2818,23 @@ mod tests {
         .unwrap();
         let repo = temp.path().join("out.git");
 
-        compile_bare_repo(&cache, &repo, None).unwrap();
-
-        git_ok(&repo, ["fsck", "--full"]);
-        assert_eq!(git_stdout(&repo, ["rev-list", "--count", "--all"]), "4");
-        let files = git_stdout(&repo, ["ls-tree", "-r", "--name-only", "HEAD"]);
-        assert!(!files.contains("행정안전부/_본부/고시/비현행 전환 고시/본문.md"));
-        let previous_body = git_stdout(
+        let error = compile_bare_repo(&cache, &repo, None).unwrap_err();
+        assert!(error.to_string().contains("current_snapshot.json"));
+        assert!(!repo.exists());
+        compile_bare_repo(&cache, &repo, Some(2)).unwrap();
+        assert_eq!(git_stdout(&repo, ["rev-list", "--count", "HEAD"]), "3");
+        let body = git_stdout(
             &repo,
             [
                 "show",
-                "HEAD~1:행정안전부/_본부/고시/비현행 전환 고시/본문.md",
+                "HEAD:행정안전부/_본부/고시/비현행 전환 고시/본문.md",
             ],
         );
-        assert!(previous_body.contains("현행여부: 'N'"));
-        assert!(previous_body.contains("비현행 마지막 본문"));
-        assert!(
-            git_stdout(&repo, ["log", "--format=%B", "--grep=비현행 제외"])
-                .contains("비현행 제외 행정규칙일련번호: 200")
-        );
+        assert!(body.contains("비현행 마지막 본문"));
     }
 
     #[test]
-    fn compile_dir_deletes_rule_when_latest_revision_is_non_current() {
+    fn tree_without_selection_keeps_latest_publication() {
         let temp = tempfile::tempdir().unwrap();
         let cache = temp.path().join("cache");
         fs::create_dir(&cache).unwrap();
@@ -2857,7 +2853,7 @@ mod tests {
         compile_dir(&cache, &output, None).unwrap();
 
         assert!(
-            !output
+            output
                 .join("행정안전부/_본부/고시/비현행 전환 고시/본문.md")
                 .exists()
         );
