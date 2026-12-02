@@ -419,6 +419,17 @@ class GoldRunResumeTests(ResumeEnv):
         kept = json.loads((self.case_dir().parent / f'admrules-{ADM}.abandoned' / '0' / 'entry.json').read_text())
         self.assertEqual(kept['key']['source_sha256'], self.judged[0])
 
+    def test_score_requires_the_same_source_bytes_and_preserves_old_reports(self):
+        self.run_gold()
+        with contextlib.redirect_stdout(io.StringIO()):
+            gold_run.score(self.out)
+        reports = {name: (self.out / name).read_bytes() for name in ('score.json', 'score.md')}
+        source = self.cache / 'admrule' / f'{ADM}.xml'
+        source.write_bytes(source.read_bytes() + b'\n')
+        with self.assertRaisesRegex(ValueError, 'source digest differs'), contextlib.redirect_stdout(io.StringIO()):
+            gold_run.score(self.out)
+        self.assertEqual({name: (self.out / name).read_bytes() for name in reports}, reports)
+
     def test_unreadable_entries_are_judged_again_and_kept(self):
         self.run_gold()
         for n, text in enumerate(('{"key":', 'null', '[]', '{"call": [1], "judgment": {"a": 1}}')):
