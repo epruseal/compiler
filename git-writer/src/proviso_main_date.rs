@@ -927,4 +927,116 @@ mod proviso_main_date_tests {
         assert!(codes(&one, Some(&llm)).contains("main-date-not-confirmed"));
         kept(std::slice::from_ref(&one), Some(&llm), "808395");
     }
+
+
+    const MAIN_AND_PART: &str =
+        "이 조례는 공포한 날부터 시행한다. 다만, 제3조는 2011년 7월 1일부터 시행한다.";
+
+    /// The path of the date of the rerun chain with rule 2 (design-v5 5.3).
+    fn rerun_path(source: &SourceRevision) -> Option<&'static str> {
+        r2_scope(R2Mode::Full, || resolve_rules_base("ordinances", source, true, None))
+            .0
+            .unwrap()
+            .gate
+            .path
+    }
+
+    /// Addendum units of a revision, each with its promulgation date label.
+    fn units(revision: &str, amendment: &str, items: &[(&str, &str)]) -> SourceRevision {
+        let units: String = items
+            .iter()
+            .map(|(label, text)| {
+                format!("<부칙단위><부칙공포일자>{label}</부칙공포일자><부칙내용><![CDATA[{text}]]></부칙내용></부칙단위>")
+            })
+            .collect();
+        let parts = format!(
+            "<조문><조><조내용>제1조(목적) 이 조례는 운영을 정한다.</조내용></조></조문><부칙>{units}</부칙>"
+        );
+        with_parts(revision, "20110415", amendment, &parts)
+    }
+
+    fn changed(one: &SourceRevision, path: &str, date_value: &str) {
+        assert_eq!(without_rule2(one, None).status, "unresolved", "{}", one.revision);
+        assert_eq!(rerun_path(one), Some(path), "{}", one.revision);
+        let plan = build(std::slice::from_ref(one), true, None);
+        let got = found(&plan, &one.revision);
+        assert_eq!(date(got), ("confirmed", Some(date_value)), "{} {:?}", one.revision, got.date_evidence);
+        assert!(decided(got), "{}", one.revision);
+        assert_eq!(timing(got).as_array().map(Vec::len), Some(1), "{}", one.revision);
+    }
+
+    #[test]
+    fn t04_a_proviso_over_two_lines_takes_the_parser_date_and_not_the_judgment() {
+        let proviso = "다만, 제68조 내지 제70조의 수입대체경비\n　 와 제126조제3항의 지출증빙서 지출일자순 편철은 2005년 1월 1일부터 시행한다.";
+        // 1174626: the own section has the article heading and a transitional article after it.
+        let text = format!("부칙 (2001.06.25) 이 규칙은 공포한 날부터 시행한다.\n부칙 (2004.10.30) 제1조(시행일) 이 규칙은 공포한 날부터 시행한다. {proviso}\n제2조(경과조치) 이 규칙 시행당시 보유중인 종전의 규정에 의한 서식은 이를 공포 후 3개월이\n　 경과한 날까지 이 규칙에 의한 서식과 병용하여 사용할 수 있다.\n");
+        let mut one = ordinance("800004", "20041030", "일부개정", &text);
+        one.category = "규칙".to_owned();
+        let quote = format!("제1조(시행일) 이 규칙은 공포한 날부터 시행한다. {proviso}");
+        let llm = ledger(&[(&one, "promulgation_day", "2004-10-30", &quote, Some(proviso))]);
+        // Without rule 2 the plan withholds the judgment for the proviso (as main did).
+        let off = DatePlan::from_sources_excluding(
+            "ordinances",
+            true,
+            [Ok(one.clone())],
+            true,
+            Some(&llm),
+            &BTreeSet::new(),
+            &BTreeSet::from([(one.identity.clone(), one.revision.clone())]),
+        )
+        .unwrap();
+        assert_eq!(date(found(&off, "800004")), ("unresolved", None));
+        let plan = build(std::slice::from_ref(&one), true, Some(&llm));
+        let got = found(&plan, "800004");
+        assert_eq!(date(got), ("confirmed", Some("2004-10-30")), "{:?}", got.date_evidence);
+        assert!(got.date_evidence["llm_not_applied"].is_object(), "{:?}", got.date_evidence);
+        assert!(decided(got));
+        // One line holds the whole proviso; the fragment of the second line is not kept apart.
+        let lines = timing(got);
+        let lines = lines.as_array().unwrap();
+        assert_eq!(lines.len(), 1, "{lines:?}");
+        let line = lines[0].as_str().unwrap();
+        assert!(line.contains("제68조") && line.ends_with("2005년 1월 1일부터 시행한다."), "{line}");
+    }
+
+    #[test]
+    fn t06_a_clause_block_of_one_part_takes_the_date_of_its_main_sentence() {
+        // A block without a heading, and a block whose first heading has no text before it.
+        changed(&ordinance("800061", "20110415", "제정", MAIN_AND_PART), "P4", "2011-04-15");
+        let headed = format!("부칙\n{MAIN_AND_PART}");
+        changed(&ordinance("800062", "20110415", "제정", &headed), "P4", "2011-04-15");
+    }
+
+    #[test]
+    fn t07_a_single_addendum_label_takes_the_date_of_its_main_sentence() {
+        let text = format!("부칙 <2011.4.15>\n{MAIN_AND_PART}");
+        changed(&ordinance("800007", "20110415", "일부개정", &text), "P3", "2011-04-15");
+    }
+
+    #[test]
+    fn t08_the_unit_label_confirms_a_unit_without_a_heading() {
+        let earlier = "이 조례는 공포한 날부터 시행한다.";
+        let one = units("800008", "일부개정", &[("20100101", earlier), ("20110415", MAIN_AND_PART)]);
+        changed(&one, "P4", "2011-04-15");
+        let headed = format!("부칙\n{MAIN_AND_PART}");
+        let one = units("800081", "일부개정", &[("20100101", earlier), ("20110415", &headed)]);
+        changed(&one, "P4", "2011-04-15");
+    }
+
+    #[test]
+    fn t18_a_clause_block_of_two_parts_keeps_the_former_result() {
+        let earlier = "이 조례는 공포한 날부터 시행한다.";
+        let two = format!("부칙\n{earlier}\n부칙\n{MAIN_AND_PART}");
+        let one = units("800018", "일부개정", &[("20100101", earlier), ("20110415", &two)]);
+        assert!(codes(&one, None).contains("clause-block-multi-section"));
+        kept(std::slice::from_ref(&one), None, "800018");
+    }
+
+    #[test]
+    fn t21_a_rerun_without_a_date_keeps_the_former_result() {
+        let text = "이 조례는 공포 후 1개월이 경과한 날부터 시행한다. 다만, 제3조는 2011년 7월 1일부터 시행한다.";
+        let one = ordinance("800021", "20110415", "제정", text);
+        assert!(codes(&one, None).contains("no-date-after-proviso"), "{:?}", codes(&one, None));
+        kept(std::slice::from_ref(&one), None, "800021");
+    }
 }
