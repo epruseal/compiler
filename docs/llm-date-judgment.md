@@ -76,7 +76,7 @@ LLM은 기간을 계산하지 않는다. "공포 후 1개월이 경과한 날" �
 
 - `source_text.read_source`는 NUL을 지운 바이트로 XML을 파싱한다. `judge.py`의 판단과 재검사, 측정 도구 `gold_run`과 `semantic_forms`가 이 함수로 원문을 읽는다. 이 함수가 돌려주는 `source_sha256`과 `source_bytes`는 원본 바이트로 잰다. 원장 키의 `source_sha256`도 이 값이다. 그래서 원장의 해시와 프롬프트에 넣은 문장은 다른 바이트에서 나온다. 원문이 그대로이면 같은 원장 항목을 찾는다.
 - `measure/full_scan.scan`(대기열 생성기가 쓴다)은 NUL을 지운 텍스트에서 메타데이터 칸을 읽는다. 머리 길이 검사와 행의 `sha256`, `bytes`는 원본 바이트로 잰다.
-- 지운 NUL이 있으면 두 함수 모두 stderr에 `warning: removed <개수> NUL character(s) from <파일 경로> before parsing` 경고를 쓴다. `read_source`는 파싱이 성공한 뒤에만 쓴다. 파싱이 실패하면 NUL을 지운 바이트의 파싱 오류로 끝난다. `scan`의 개수는 그 행이 메타데이터를 읽은 바이트에서 센다. 시행일자가 유효한 행은 머리(머리에서 시행일자를 찾지 못했으면 파일 전체)에서, 그 밖의 행은 파일 전체에서 센다.
+- 지운 NUL이 있으면 두 함수 모두 stderr에 `warning: removed <개수> NUL character(s) from <파일 경로> before parsing` 경고를 쓴다. `read_source`는 파싱이 성공한 뒤에만 쓴다. 파싱이 실패하면 NUL을 지운 바이트의 파싱 오류로 끝난다. `scan`의 개수는 그 행이 읽은 바이트에서 센다. 시행일자가 유효한 행은 머리(머리에서 시행일자를 찾지 못했으면 파일 전체)에서, 그 밖의 행은 파일 전체에서 센다.
 - 시험은 `tools/llm-date-judgment/tests/test_nul.py`에 있다.
 
 ## 실행

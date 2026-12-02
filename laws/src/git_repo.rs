@@ -1628,9 +1628,9 @@ mod tests {
 
     #[test]
     fn finish_supports_relative_output_paths() {
-        // The process working directory is shared by all tests that run in
-        // parallel. So this test does not change it. It runs itself again in a
-        // child process that starts in the temporary directory.
+        // Tests that run in parallel share the process working directory.
+        // This test does not change it. A child process runs the test again
+        // from the temporary directory.
         const CHILD: &str = "LEGALIZE_KR_TEST_RELATIVE_OUTPUT_CHILD";
         if std::env::var_os(CHILD).is_some() {
             let mut writer = BareRepoWriter::create(Path::new("output.git")).unwrap();
@@ -1666,7 +1666,7 @@ mod tests {
             String::from_utf8_lossy(&child.stdout),
             String::from_utf8_lossy(&child.stderr)
         );
-        // The filter must select this test in the child, or nothing is written.
+        // The child must run this test and write its output repository.
         assert!(
             String::from_utf8_lossy(&child.stdout).contains("test result: ok. 1 passed"),
             "child test did not run:\n{}",
