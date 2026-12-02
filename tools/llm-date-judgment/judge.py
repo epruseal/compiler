@@ -10,7 +10,9 @@ ledger, skips protected revisions and keys that hold a current-policy entry, res
 raw response only for a key without an entry, calls the CLI for the rest up to --max-calls, stops
 after 5 consecutive calls without a judgment (a stop on keys other than those of the previous stop
 does not count against them; a stop on the keys of the previous stop counts), skips a target that failed 3 times and records it in the ledger as
-kind failed (no date; --retry-failed or a new policy tries it again), and compacts again at the end. See docs/llm-date-judgment.md.
+kind failed (no date; --retry-failed or a new policy tries it again), and compacts again at the end.
+A forced interruption does not end a streak of failures: the next run continues it (open_streak).
+See docs/llm-date-judgment.md.
 """
 import argparse
 import datetime
@@ -156,9 +158,17 @@ def parse_response(stdout):
         response = json.loads(stdout)
     except ValueError:
         return None, {'error': 'stdout is not JSON'}
-    info = {'is_error': response.get('is_error'), 'usage': response.get('usage'),
-            'total_cost_usd': response.get('total_cost_usd'), 'result': (response.get('result') or '')[:200]
-            if response.get('is_error') else None}
+    if not isinstance(response, dict):
+        return None, {'error': 'stdout is not a JSON object'}
+    usage = response.get('usage')
+    cost = response.get('total_cost_usd')
+    result = response.get('result')
+    info = {'is_error': response.get('is_error'), 'usage': usage if isinstance(usage, dict) else None,
+            'total_cost_usd': cost if isinstance(cost, (int, float)) and not isinstance(cost, bool) else None,
+            'result': None}
+    if response.get('is_error'):
+        # Only a string result is kept as a summary; any other type gets a fixed text, never raw content.
+        info['result'] = result[:200] if isinstance(result, str) else ('' if result is None else 'result is not a string')
     judgment = response.get('structured_output')
     if response.get('is_error') or not isinstance(judgment, dict):
         return None, info
@@ -242,6 +252,8 @@ def find_raw(ops, policy, sha, config=None):
             judgment, info = parse_response((d / 'stdout.json').read_text(encoding='utf-8'))
         except (OSError, ValueError):
             continue
+        if not usable_call_args(args):
+            continue
         if ledger_mod.same_policy(args, policy, call=True) and judgment is not None and args.get('exit') == 0:
             if ledger_mod.has_api_policy(policy):
                 try:
@@ -254,6 +266,49 @@ def find_raw(ops, policy, sha, config=None):
                     continue
             return d, args, judgment, info
     return None
+
+
+def usable_call_args(args):
+    """True when a stored call-args.json has the shape that a restore reads."""
+    optional_text = (str, type(None))
+    return (isinstance(args, dict) and isinstance(args.get('judged_at'), str)
+            and isinstance(args.get('parser'), (dict, type(None)))
+            and isinstance(args.get('next_promulgation'), optional_text)
+            and isinstance(args.get('body_excerpt'), (bool, type(None)))
+            and (args.get('seconds') is None or (isinstance(args.get('seconds'), (int, float))
+                                                 and not isinstance(args.get('seconds'), bool))))
+
+
+class FailuresFormatError(ValueError):
+    pass
+
+
+def load_failures(path):
+    """The failures file of a policy. counts: failures per target key; last_stop: the distinct keys of the
+    last stop; forgiven: one key per failed call taken back at that stop; errors: last error summary per key;
+    open_streak: one key per failed call of a streak that a forced interruption left open."""
+    empty = {'counts': {}, 'last_stop': [], 'forgiven': [], 'errors': {}, 'open_streak': []}
+    if not path.exists():
+        return empty
+    try:
+        data = json.loads(path.read_text(encoding='utf-8'))
+    except ValueError:
+        raise FailuresFormatError(f'failures file is not JSON: {path}') from None
+    if not isinstance(data, dict):
+        raise FailuresFormatError(f'failures file is not a JSON object: {path}')
+    out = dict(empty)
+    for name in empty:
+        value = data.get(name, empty[name])
+        if name == 'counts':
+            ok = isinstance(value, dict) and all(isinstance(v, int) and not isinstance(v, bool) for v in value.values())
+        elif name == 'errors':
+            ok = isinstance(value, dict) and all(isinstance(v, str) for v in value.values())
+        else:
+            ok = isinstance(value, list) and all(isinstance(v, str) for v in value)
+        if not ok:
+            raise FailuresFormatError(f'failures file field {name} has a wrong type: {path}')
+        out[name] = value
+    return out
 
 
 def failures_root(ops, policy):
@@ -312,15 +367,8 @@ def run_locked(args, ops):
               'compaction_start': led.compact(policy, protected, list_sha, recheck_factory(args.cache))}
     entries = {ledger_mod.key_of(e): e for e in led.load()['entries']}
     failures_path = failures_root(ops, policy) / f'failures-{args.dataset}.json'
-    # counts: failures per target key; last_stop: the keys of the last run of failures that stopped a
-    # run; forgiven: those of them whose failure was taken back; errors: last error summary per key.
-    failures = json.loads(failures_path.read_text(encoding='utf-8')) if failures_path.exists() else {}
-    failures = {'counts': failures.get('counts', {}), 'last_stop': failures.get('last_stop', []),
-                'forgiven': failures.get('forgiven', []), 'errors': failures.get('errors', {})}
-    counts = failures['counts']
     calls = restored = skipped_protected = skipped_done = 0
     skipped_failed_keys, skipped_source_changed_keys = [], []
-    streak = []
     stopped = None
     workdir = ops / 'empty-cwd'
     workdir.mkdir(exist_ok=True)
@@ -330,10 +378,19 @@ def run_locked(args, ops):
         ledger_mod.atomic_write(failures_path, json.dumps(failures, ensure_ascii=False, indent=1, sort_keys=True) + '\n')
 
     if args.retry_failed:
-        # The reset is written at once, so it does not depend on what the calls of this run do.
-        failures = {'counts': {}, 'last_stop': [], 'forgiven': [], 'errors': {}}
-        counts = failures['counts']
+        # The reset is written at once, so it does not depend on what the calls of this run do. The old
+        # file is not read, so a malformed one does not stop the reset.
+        failures = {'counts': {}, 'last_stop': [], 'forgiven': [], 'errors': {}, 'open_streak': []}
         save_failures()
+    else:
+        try:
+            failures = load_failures(failures_path)
+        except FailuresFormatError as error:
+            print(error, file=sys.stderr)
+            return 2
+    counts = failures['counts']
+    # A streak that a forced interruption left open goes on in this run.
+    streak = list(failures['open_streak'])
 
     for t in targets:
         key = t['key']
@@ -396,19 +453,29 @@ def run_locked(args, ops):
         (d / 'stderr.txt').write_text(stderr, encoding='utf-8')
         call_args = dict(policy, key=key, exit=exit_code, seconds=seconds, judged_at=judged_at,
                          next_promulgation=t.get('next_promulgation'), parser=t.get('parser'), body_excerpt=excerpt)
-        (d / 'call-args.json').write_text(json.dumps(call_args, ensure_ascii=False, indent=1), encoding='utf-8')
         judgment, info = response_of(stdout, exit_code)
+        if judgment is not None and streak:
+            # The success ends the streak. It is saved before call-args.json, so a kill after this point
+            # cannot join the failures before and after the success into one streak.
+            streak = []
+            failures['open_streak'] = []
+            save_failures()
+        (d / 'call-args.json').write_text(json.dumps(call_args, ensure_ascii=False, indent=1), encoding='utf-8')
         if judgment is None:
+            # A call killed before this save is not counted; the next run calls the key again.
+            streak.append(fkey)
             counts[fkey] = counts.get(fkey, 0) + 1
             failures['errors'][fkey] = one_error(info)
-            save_failures()
-            streak.append(fkey)
-            if len(streak) >= STOP_AFTER_FAILURES:
+            failures['open_streak'] = list(streak)
+            # A streak carried over a kill can hold a key twice, so the stop counts distinct keys and
+            # the forgiveness takes back one count per failed call.
+            distinct = sorted(set(streak))
+            if len(distinct) >= STOP_AFTER_FAILURES:
                 # lead-compiler2-a2-a3-20261117: a stop on keys other than those of the previous stop
                 # is taken as a shared cause (usage limit, login) and its failures are taken back. A
                 # stop on the keys of the previous stop counts, with the failures taken back before,
                 # so the third same stop reaches the target limit.
-                if sorted(streak) == sorted(failures['last_stop']):
+                if distinct == sorted(set(failures['last_stop'])):
                     for f in failures['forgiven']:
                         counts[f] += 1
                     failures['forgiven'] = []
@@ -416,16 +483,21 @@ def run_locked(args, ops):
                     for f in streak:
                         counts[f] -= 1
                     failures['forgiven'] = list(streak)
-                failures['last_stop'] = list(streak)
+                failures['last_stop'] = distinct
+                failures['open_streak'] = []
                 save_failures()
                 stopped = f'{STOP_AFTER_FAILURES} consecutive calls without a judgment; last: {info}'
                 report['stop_keys'] = list(streak)
                 break
+            save_failures()
             continue
-        streak = []
         raw_ref = {'path': str(d.relative_to(ops)), 'stdout_sha256': ledger_mod.file_sha256(d / 'stdout.json')}
         usage = dict(info.get('usage') or {}, seconds=seconds, total_cost_usd=info.get('total_cost_usd'))
         led.add(build_entry(t, meta, fields, judgment, policy, raw_ref, usage, excerpt, judged_at))
+    if failures['open_streak']:
+        # A normal end (all targets seen or max-calls) closes the streak; only a kill leaves it open.
+        failures['open_streak'] = []
+        save_failures()
     report.update({'calls': calls, 'restored': restored, 'skipped_protected': skipped_protected, 'skipped_done': skipped_done,
                    'skipped_failed': len(skipped_failed_keys), 'skipped_failed_keys': skipped_failed_keys,
                    'skipped_source_changed': len(skipped_source_changed_keys),
