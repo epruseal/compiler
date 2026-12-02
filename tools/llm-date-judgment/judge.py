@@ -163,7 +163,7 @@ def parse_response(stdout):
     usage = response.get('usage')
     cost = response.get('total_cost_usd')
     result = response.get('result')
-    info = {'is_error': response.get('is_error'), 'usage': usage if isinstance(usage, dict) else None,
+    info = {'is_error': bool(response.get('is_error')), 'usage': usage if isinstance(usage, dict) else None,
             'total_cost_usd': cost if isinstance(cost, (int, float)) and not isinstance(cost, bool) else None,
             'result': None}
     if response.get('is_error'):
@@ -292,8 +292,8 @@ def load_failures(path):
         return empty
     try:
         data = json.loads(path.read_text(encoding='utf-8'))
-    except ValueError:
-        raise FailuresFormatError(f'failures file is not JSON: {path}') from None
+    except (OSError, ValueError):
+        raise FailuresFormatError(f'failures file is not readable JSON: {path}') from None
     if not isinstance(data, dict):
         raise FailuresFormatError(f'failures file is not a JSON object: {path}')
     out = dict(empty)
@@ -308,6 +308,9 @@ def load_failures(path):
         if not ok:
             raise FailuresFormatError(f'failures file field {name} has a wrong type: {path}')
         out[name] = value
+    # The stop changes the count of every key of the streak and of forgiven.
+    if not set(out['open_streak']) | set(out['forgiven']) <= set(out['counts']):
+        raise FailuresFormatError(f'failures file names a key without a count: {path}')
     return out
 
 
@@ -487,7 +490,7 @@ def run_locked(args, ops):
                 failures['open_streak'] = []
                 save_failures()
                 stopped = f'{STOP_AFTER_FAILURES} consecutive calls without a judgment; last: {info}'
-                report['stop_keys'] = list(streak)
+                report['stop_keys'] = list(dict.fromkeys(streak))
                 break
             save_failures()
             continue

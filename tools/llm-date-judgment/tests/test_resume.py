@@ -243,6 +243,35 @@ class StreakTests(ResumeEnv):
         self.assertEqual(self.calls(), before)
         self.assertEqual(sorted(e['kind'] for e in self.canonical()['entries']), ['failed', 'failed'])
 
+    def test_normal_end_closes_the_streak(self):
+        """Runs that end at --max-calls must not carry their failures into one long streak."""
+        judge.STOP_AFTER_FAILURES = 3
+        judge.TARGET_FAILURE_LIMIT = 3
+        self.set_targets(['R0', 'R1', 'R2', 'R3'])
+        os.environ['FAKE_MODE'] = 'exit1'
+        for _ in range(3):
+            self.assertEqual(self.judge(max_calls=2)[0], 0)
+            self.assertEqual(self.failures()['open_streak'], [])
+        self.assertEqual(self.judge()[0], 0)
+        self.assertEqual(self.failures()['counts'], {key_of('R0'): 3, key_of('R1'): 3, key_of('R2'): 1, key_of('R3'): 1})
+        self.assertEqual(sorted(e['kind'] for e in self.canonical()['entries']), ['failed', 'failed'])
+
+    def test_same_stop_over_a_kill_counts_the_forgiven_failures(self):
+        """A kill between two stops on the same keys: the second stop is still the same stop."""
+        judge.STOP_AFTER_FAILURES = 3
+        self.set_targets(['R0', 'R1', 'R2'])
+        os.environ['FAKE_MODE'] = 'exit1'
+        self.assertEqual(self.judge()[0], 3)
+        self.killed_run(kill_after_failures_save())
+        self.assertEqual(self.failures()['open_streak'], [key_of('R0')])
+        code, out = self.judge()
+        self.assertEqual(code, 3)
+        doc = self.failures()
+        self.assertEqual(doc['counts'], {key_of('R0'): 3, key_of('R1'): 2, key_of('R2'): 2})
+        self.assertEqual(doc['forgiven'], [])
+        report = json.loads([line for line in out.splitlines() if line.startswith('{')][-1])
+        self.assertEqual(report['stop_keys'], [key_of('R0'), key_of('R1'), key_of('R2')])
+
     def test_open_streak_belongs_to_its_policy(self):
         """Control: the failures file is per policy, so another effort does not continue the streak."""
         os.environ['FAKE_MODE'] = 'exit1'
@@ -255,13 +284,20 @@ class StreakTests(ResumeEnv):
         os.environ['FAKE_MODE'] = 'exit1'
         self.judge()
         path = next((self.ops / 'failures').rglob('failures-admrules.json'))
-        for text in ('[]', '{"counts": []}', '{"open_streak": "x"}', '{"counts": {"k": "1"}}', 'not json'):
-            path.write_text(text)
+        for text in ('[]', '{"counts": []}', '{"open_streak": "x"}', '{"counts": {"k": "1"}}', 'not json',
+                     '{"open_streak": ["x"]}', '{"counts": {}, "forgiven": ["x"]}', 'folder'):
+            if text == 'folder':
+                path.unlink()
+                path.mkdir()
+            else:
+                path.write_text(text)
             before = self.calls()
             code, out = self.judge()
             self.assertEqual(code, 2, text)
             self.assertEqual(self.calls(), before)
             self.assertIn('failures file', out)
+        path.rmdir()
+        path.write_text('not json')
         os.environ['FAKE_MODE'] = 'ok'
         self.assertEqual(self.judge('--retry-failed')[0], 0)
         self.assertEqual([e['kind'] for e in self.canonical()['entries']], ['judged'])
@@ -270,7 +306,8 @@ class StreakTests(ResumeEnv):
 class MalformedResponseTests(ResumeEnv):
     def test_live_responses_of_the_wrong_shape_count_as_failures(self):
         cases = ['null', f'["{MARKER}"]', '1', f'"{MARKER}"', json.dumps({'is_error': True, 'result': [MARKER]}),
-                 json.dumps({'is_error': True, 'result': 5}), json.dumps({'is_error': True, 'result': {'m': MARKER}})]
+                 json.dumps({'is_error': True, 'result': 5}), json.dumps({'is_error': True, 'result': {'m': MARKER}}),
+                 json.dumps({'is_error': [MARKER]}), json.dumps({'is_error': MARKER})]
         judge.TARGET_FAILURE_LIMIT = len(cases) + 1
         for n, stdout in enumerate(cases, 1):
             os.environ['FAKE_STDOUT'] = stdout
