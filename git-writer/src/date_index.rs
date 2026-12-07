@@ -11,7 +11,7 @@ use anyhow::{Context, Result, bail, ensure};
 use quick_xml::Reader;
 use quick_xml::events::Event;
 use regex::Regex;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use time::{Date, Duration, Month, PrimitiveDateTime, Time, UtcOffset};
@@ -61,7 +61,7 @@ pub struct SourceRevision {
 }
 
 /// A dated occurrence with independent source evidence.
-#[derive(Clone, Serialize)]
+#[derive(Clone, Serialize, Deserialize)]
 pub struct Occurrence {
     source_path: String,
     /// Exact publication date text from the source.
@@ -83,7 +83,7 @@ pub struct Occurrence {
     promulgation_rank: Option<u64>,
     enforcement_rank: Option<u64>,
     /// Date semantics for which this occurrence has no usable date. Absent means none.
-    #[serde(skip_serializing_if = "Vec::is_empty")]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub undated_semantics: Vec<String>,
     /// What the gate needs; it is no part of the index.
     #[serde(skip)]
@@ -95,9 +95,10 @@ pub struct Occurrence {
 
 include!("own_addendum.rs");
 include!("proviso_main_date.rs");
+include!("disk_plan.rs");
 
 /// A distinct XML copy with all its occurrences.
-#[derive(Clone, Serialize)]
+#[derive(Clone, Serialize, Deserialize)]
 struct Revision {
     identity: String,
     revision: String,
@@ -114,7 +115,7 @@ struct Revision {
     /// True when the first occurrence has a date and separate application timing sentences
     /// (see `separate_timing`). `summarize` sets it. Absent from the index when false, so a
     /// revision without the mark keeps its bytes.
-    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     separate_application_timing: bool,
     occurrences: Vec<Occurrence>,
     body: Value,
@@ -180,6 +181,14 @@ impl Drop for StagedRepository {
             let _ = fs::remove_dir_all(&self.owned);
         }
     }
+}
+
+/// The ledger metadata of a plan that uses an LLM ledger (compiler#2).
+fn ledger_value(ledger: &crate::llm_ledger::LlmLedger) -> Value {
+    json!({"ledger": format!("ledger/{}.json", ledger.dataset), "sha256": ledger.sha256,
+        "policy": ledger.policy, "protected_list_sha256": ledger.protected_list_sha256,
+        "usable_judgments": ledger.len(), "usable_cross_checks": ledger.cross_len(),
+        "decision": "lead-c2-integration-contract-20261117"})
 }
 
 /// Date of the first commit in every build: 2026-03-30 12:00 KST, as in the default build.
@@ -7709,6 +7718,31 @@ impl DatePlan {
         llm: Option<&crate::llm_ledger::LlmLedger>,
         excluded: &BTreeSet<(String, String)>,
     ) -> Result<Self> {
+        let mut plan = Self::assemble_unranked(
+            dataset,
+            enforcement,
+            sources,
+            keep_xml,
+            keep_markdown,
+            llm,
+            excluded,
+        )?;
+        plan.assign_ranks()?;
+        plan.validate_occurrences()?;
+        Ok(plan)
+    }
+
+    /// `assemble` without the ranks and the validation. A disk plan (compiler#44) assembles one
+    /// identity at a time with it and gives the ranks over all identities later.
+    fn assemble_unranked(
+        dataset: &str,
+        enforcement: bool,
+        sources: impl IntoIterator<Item = Result<(SourceRevision, Prepared)>>,
+        keep_xml: bool,
+        keep_markdown: bool,
+        llm: Option<&crate::llm_ledger::LlmLedger>,
+        excluded: &BTreeSet<(String, String)>,
+    ) -> Result<Self> {
         let mut plan = Self {
             dataset: dataset.to_owned(),
             basis: if enforcement {
@@ -7725,12 +7759,7 @@ impl DatePlan {
             bodies: BTreeMap::new(),
             markdown_hashes: Vec::new(),
             unparsable: Vec::new(),
-            llm: llm.map(|ledger| {
-                json!({"ledger": format!("ledger/{}.json", ledger.dataset), "sha256": ledger.sha256,
-                    "policy": ledger.policy, "protected_list_sha256": ledger.protected_list_sha256,
-                    "usable_judgments": ledger.len(), "usable_cross_checks": ledger.cross_len(),
-                    "decision": "lead-c2-integration-contract-20261117"})
-            }),
+            llm: llm.map(ledger_value),
         };
         let mut copies = BTreeMap::new();
         for item in sources {
@@ -7798,8 +7827,6 @@ impl DatePlan {
             plan.mark_llm_dates();
             plan.check_llm_cross(ledger);
         }
-        plan.assign_ranks()?;
-        plan.validate_occurrences()?;
         Ok(plan)
     }
 
@@ -8662,45 +8689,20 @@ impl DatePlan {
 
     /// Renders the mode-specific body without changing the default body.
     fn replay_body(&self, source: usize) -> Result<Vec<u8>> {
-        let original = String::from_utf8(self.sources[source].markdown.clone())?;
-        let occurrence = self.occurrence(source);
-        ensure!(
-            original.starts_with("---\n"),
-            "source body lacks frontmatter"
-        );
-        let mut extra = format!(
-            "날짜판단상태: {}\n법적시행일: {}\n검색배치일: {}\n시행일판단근거: {}\n",
-            serde_json::to_string(&occurrence.status)?,
-            serde_json::to_string(&occurrence.enforcement_date)?,
-            serde_json::to_string(&self.event_date(source, true))?,
-            serde_json::to_string(&occurrence.reason)?
-        );
-        // A date of an LLM judgment names its sentence (docs/llm-date-judgment.md, compiler#2).
-        if occurrence.status == "llm" {
-            extra.push_str(&format!(
-                "시행일근거문장: {}\n",
-                serde_json::to_string(&occurrence.date_evidence["llm_judgment"]["quote"])?
-            ));
-        }
-        // A dated revision whose addendum sets a separate application timing names those
-        // sentences (compiler#5). Without them the body keeps its bytes.
-        if let Some(sentences) = separate_timing(&occurrence.status, &occurrence.date_evidence) {
-            extra.push_str(&format!(
-                "별도적용시기: true\n별도적용시기문장: {}\n",
-                serde_json::to_string(sentences)?
-            ));
-        }
-        Ok(format!("---\n{extra}{}", &original[4..]).into_bytes())
+        replay_body_with(
+            self.sources[source].markdown.clone(),
+            &replay_header(self.occurrence(source))?,
+        )
     }
 
     /// Encodes a source identifier without path collisions.
     fn candidate_path(&self, revision: usize) -> String {
         let revision = &self.revisions[revision];
-        format!(
-            ".legalize/candidates/{}/{}/{}.md",
-            identity_directory(&self.dataset, &revision.identity),
-            identity_name(&revision.revision),
-            revision.copy_id
+        candidate_path_of(
+            &self.dataset,
+            &revision.identity,
+            &revision.revision,
+            &revision.copy_id,
         )
     }
 
@@ -8947,14 +8949,7 @@ impl DatePlan {
             let content = self.replay_body(source).unwrap();
             json!({"kind":"inline", "text":String::from_utf8(content.clone()).unwrap(), "sha256":sha256(&content)})
         });
-        let mut fragment = Vec::new();
-        fragment.extend_from_slice(b"    ");
-        for byte in serde_json::to_vec_pretty(&serde_json::to_value(&revision)?)? {
-            fragment.push(byte);
-            if byte == b'\n' {
-                fragment.extend_from_slice(b"    ");
-            }
-        }
+        let fragment = revision_fragment_bytes(&revision)?;
         // An inline body may turn into a Git body later, so only Git bodies are kept.
         if revision.body["kind"] == "git" {
             cache.fragments[index] = Some((count, fragment.clone()));
@@ -8973,36 +8968,16 @@ impl DatePlan {
         date: Option<&str>,
         cache: &mut SnapshotCache,
     ) -> Result<Vec<u8>> {
-        let mut out = Vec::new();
-        out.extend_from_slice(
-            format!(
-                "{{\n  \"basis\": {},\n  \"dataset\": {},\n  \"identity\": {},\n  \"revisions\": [",
-                serde_json::to_string(&self.basis)?,
-                serde_json::to_string(&self.dataset)?,
-                serde_json::to_string(identity)?
-            )
-            .as_bytes(),
-        );
-        let mut first = true;
-        for index in revisions {
-            if let Some(fragment) = self.revision_fragment(*index, date, cache)? {
-                out.extend_from_slice(if first { b"\n" } else { b",\n" });
-                first = false;
-                out.extend_from_slice(&fragment);
-            }
-        }
-        if !first {
-            out.extend_from_slice(b"\n  ");
-        }
-        out.extend_from_slice(
-            format!(
-                "],\n  \"schema_version\": {},\n  \"snapshot_date\": {}\n}}",
-                if self.llm.is_some() { 2 } else { 1 },
-                serde_json::to_string(&date)?
-            )
-            .as_bytes(),
-        );
-        Ok(out)
+        identity_file_with(
+            &self.basis,
+            &self.dataset,
+            identity,
+            self.llm.is_some(),
+            date,
+            revisions
+                .iter()
+                .map(|index| self.revision_fragment(*index, date, cache)),
+        )
     }
 
     /// Commits the index files of the given identities in one commit.
@@ -9144,81 +9119,11 @@ impl DatePlan {
     /// Lists the revisions whose written label date was applied because it is later than the
     /// promulgation date, so a reader can audit a label that may be a typo.
     fn label_date_report(&self) -> Result<Value> {
-        let mut entries = Vec::new();
-        let mut deferred = Vec::new();
+        let mut report = LabelReport::default();
         for revision in &self.revisions {
-            let evidence = &revision.date_evidence;
-            if evidence["decision"] == "label-date-after-next-revision" {
-                deferred.push(json!({
-                    "dataset": self.dataset,
-                    "identity": revision.identity,
-                    "revision": revision.revision,
-                    "promulgation_date": revision.promulgation_date,
-                    "label_date": evidence["label_date"],
-                    "next_revision": evidence["next_revision"],
-                    "next_promulgation_date": evidence["next_promulgation_date"],
-                    "attributed_label": evidence["attributed_label"],
-                }));
-            }
-            // The report follows the final state: a label date that a hold made unresolved (the
-            // guard of r24, the gate, or the repeal-before-effective rule) is no applied date.
-            if revision.status.as_deref() != Some("confirmed")
-                || evidence["decision"] != "single-label-date-priority-20261103"
-                || evidence["applied_side"] != "label"
-            {
-                continue;
-            }
-            let day = |text: Option<&str>| {
-                text.and_then(|text| compact_date(&text.replace('-', "")))
-                    .context("label date report needs valid dates")
-            };
-            let promulgation = day(revision.promulgation_date.as_deref())?;
-            let label = day(evidence["label_date"].as_str())?;
-            entries.push(json!({
-                "dataset": self.dataset,
-                "identity": revision.identity,
-                "revision": revision.revision,
-                "promulgation_date": iso(promulgation),
-                "label_date": iso(label),
-                "days_after_promulgation": (label - promulgation).whole_days(),
-                "attributed_label": evidence["attributed_label"],
-            }));
+            report.add(&self.dataset, revision)?;
         }
-        // A label date that an LLM judgment selected is reported too (user decision, comment
-        // 6599299359 item 4; compiler#2). The list exists only in a plan built with a ledger.
-        let mut llm_entries = Vec::new();
-        for revision in &self.revisions {
-            let judgment = &revision.date_evidence["llm_judgment"];
-            if revision.status.as_deref() == Some("llm") && judgment["outcome"] == "label_date" {
-                llm_entries.push(json!({
-                    "dataset": self.dataset,
-                    "identity": revision.identity,
-                    "revision": revision.revision,
-                    "promulgation_date": revision.promulgation_date,
-                    "label_date": revision.enforcement_date,
-                    "section_label": judgment["section_label"],
-                    "quote": judgment["quote"],
-                }));
-            }
-        }
-        for list in [&mut entries, &mut deferred, &mut llm_entries] {
-            list.sort_by(|a, b| {
-                (a["identity"].as_str(), a["revision"].as_str())
-                    .cmp(&(b["identity"].as_str(), b["revision"].as_str()))
-            });
-        }
-        let mut report = json!({
-            "schema_version": 1,
-            "basis": self.basis,
-            "dataset": self.dataset,
-            "decision": "single-label-date-priority-20261103",
-            "label_date_applied": entries,
-            "label_date_unresolved_after_next_revision": deferred,
-        });
-        if self.llm.is_some() {
-            report["llm_label_date_applied"] = json!(llm_entries);
-        }
-        Ok(report)
+        Ok(report.finish(&self.basis, &self.dataset, self.llm.is_some()))
     }
 
     /// Verifies reachable body references and publishes the mandatory external index last.
@@ -9289,76 +9194,13 @@ impl DatePlan {
                 }
             };
         let diagnostic = diagnostic.context("missing enforcement diagnostic")?;
-        let mut diagnostic_path = staged.final_path.as_os_str().to_os_string();
-        diagnostic_path.push(".label-date-applied.json");
-        let diagnostic_path = PathBuf::from(diagnostic_path);
-        let mut owned_files: Vec<PathBuf> = Vec::new();
-        let result = (|| -> Result<()> {
-            for (destination, content) in [(diagnostic_path.as_path(), &diagnostic), (path, &bytes)]
-            {
-                let mut temporary = destination.as_os_str().to_os_string();
-                temporary.push(format!(".tmp.{}", std::process::id()));
-                let temporary = PathBuf::from(temporary);
-                let mut file = OpenOptions::new()
-                    .write(true)
-                    .create_new(true)
-                    .open(&temporary)
-                    .with_context(|| format!("cannot stage {}", destination.display()))?;
-                owned_files.push(temporary);
-                file.write_all(content)?;
-                file.sync_all()?;
-            }
-            fs::create_dir(&staged.final_path)
-                .with_context(|| format!("cannot reserve {}", staged.final_path.display()))?;
-            if let Err(error) = hook("after_reserve") {
-                return match fs::remove_dir(&staged.final_path) {
-                    Ok(()) => Err(error),
-                    Err(cleanup) => Err(error).context(format!(
-                        "cannot recover reservation {}: {cleanup}",
-                        staged.final_path.display()
-                    )),
-                };
-            }
-            // A different process could replace our empty reservation with its own empty directory.
-            if let Err(error) = fs::rename(&staged.owned, &staged.final_path) {
-                let cleanup = fs::remove_dir(&staged.final_path);
-                return Err(error).context(format!(
-                    "cannot place repository {}; reservation cleanup: {:?}",
-                    staged.final_path.display(),
-                    cleanup.err()
-                ));
-            }
-            staged.owned = staged.final_path.clone();
-            hook("after_place")?;
-            fs::hard_link(&owned_files[0], &diagnostic_path)
-                .with_context(|| format!("cannot publish {}", diagnostic_path.display()))?;
-            owned_files.push(diagnostic_path.clone());
-            fs::remove_file(&owned_files[0])
-                .with_context(|| format!("cannot remove {}", owned_files[0].display()))?;
-            fs::hard_link(&owned_files[1], path)
-                .with_context(|| format!("cannot publish date index {}", path.display()))?;
-            owned_files.push(path.to_path_buf());
-            fs::remove_file(&owned_files[1])
-                .with_context(|| format!("cannot remove {}", owned_files[1].display()))?;
-            Ok(())
-        })();
-        if let Err(error) = result {
-            let mut remaining = Vec::new();
-            for file in owned_files.iter().rev() {
-                if fs::remove_file(file).is_err() && file.exists() {
-                    remaining.push(file.display().to_string());
-                }
-            }
-            if fs::remove_dir_all(&staged.owned).is_err() && staged.owned.exists() {
-                remaining.push(staged.owned.display().to_string());
-            } else {
-                staged.armed = false;
-            }
-            return Err(error).context(format!("recovery left paths: {remaining:?}"));
-        }
-        staged.armed = false;
-        eprintln!("date index: {}", path.display());
-        Ok(())
+        place_enforcement(
+            staged,
+            path,
+            &diagnostic,
+            |file| Ok(file.write_all(&bytes)?),
+            hook,
+        )
     }
 
     fn prepare_publication(
@@ -9476,21 +9318,315 @@ impl DatePlan {
     }
 }
 
+/// The front matter lines that the enforcement mode adds to the body of an occurrence.
+fn replay_header(occurrence: &Occurrence) -> Result<String> {
+    let event = occurrence
+        .enforcement_date
+        .as_deref()
+        .or(occurrence.exposure_date.as_deref());
+    let mut extra = format!(
+        "날짜판단상태: {}\n법적시행일: {}\n검색배치일: {}\n시행일판단근거: {}\n",
+        serde_json::to_string(&occurrence.status)?,
+        serde_json::to_string(&occurrence.enforcement_date)?,
+        serde_json::to_string(&event)?,
+        serde_json::to_string(&occurrence.reason)?
+    );
+    // A date of an LLM judgment names its sentence (docs/llm-date-judgment.md, compiler#2).
+    if occurrence.status == "llm" {
+        extra.push_str(&format!(
+            "시행일근거문장: {}\n",
+            serde_json::to_string(&occurrence.date_evidence["llm_judgment"]["quote"])?
+        ));
+    }
+    // A dated revision whose addendum sets a separate application timing names those
+    // sentences (compiler#5). Without them the body keeps its bytes.
+    if let Some(sentences) = separate_timing(&occurrence.status, &occurrence.date_evidence) {
+        extra.push_str(&format!(
+            "별도적용시기: true\n별도적용시기문장: {}\n",
+            serde_json::to_string(sentences)?
+        ));
+    }
+    Ok(extra)
+}
+
+/// Puts the enforcement front matter lines `header` at the start of a source body.
+fn replay_body_with(markdown: Vec<u8>, header: &str) -> Result<Vec<u8>> {
+    let original = String::from_utf8(markdown)?;
+    ensure!(
+        original.starts_with("---\n"),
+        "source body lacks frontmatter"
+    );
+    Ok(format!("---\n{header}{}", &original[4..]).into_bytes())
+}
+
+/// The candidate path of a revision copy: it encodes the source identifier without collisions.
+fn candidate_path_of(dataset: &str, identity: &str, revision: &str, copy_id: &str) -> String {
+    format!(
+        ".legalize/candidates/{}/{}/{}.md",
+        identity_directory(dataset, identity),
+        identity_name(revision),
+        copy_id
+    )
+}
+
+/// The pretty-printed JSON of one revision, indented for an element of the `revisions` array of
+/// an identity file.
+fn revision_fragment_bytes(revision: &Revision) -> Result<Vec<u8>> {
+    let mut fragment = Vec::new();
+    fragment.extend_from_slice(b"    ");
+    for byte in serde_json::to_vec_pretty(&serde_json::to_value(revision)?)? {
+        fragment.push(byte);
+        if byte == b'\n' {
+            fragment.extend_from_slice(b"    ");
+        }
+    }
+    Ok(fragment)
+}
+
+/// Writes the index file of one identity around the fragments of its revisions. A revision
+/// without a fragment is left out.
+fn identity_file_with(
+    basis: &str,
+    dataset: &str,
+    identity: &str,
+    llm: bool,
+    date: Option<&str>,
+    fragments: impl IntoIterator<Item = Result<Option<Vec<u8>>>>,
+) -> Result<Vec<u8>> {
+    let mut out = Vec::new();
+    out.extend_from_slice(
+        format!(
+            "{{\n  \"basis\": {},\n  \"dataset\": {},\n  \"identity\": {},\n  \"revisions\": [",
+            serde_json::to_string(basis)?,
+            serde_json::to_string(dataset)?,
+            serde_json::to_string(identity)?
+        )
+        .as_bytes(),
+    );
+    let mut first = true;
+    for fragment in fragments {
+        if let Some(fragment) = fragment? {
+            out.extend_from_slice(if first { b"\n" } else { b",\n" });
+            first = false;
+            out.extend_from_slice(&fragment);
+        }
+    }
+    if !first {
+        out.extend_from_slice(b"\n  ");
+    }
+    out.extend_from_slice(
+        format!(
+            "],\n  \"schema_version\": {},\n  \"snapshot_date\": {}\n}}",
+            if llm { 2 } else { 1 },
+            serde_json::to_string(&date)?
+        )
+        .as_bytes(),
+    );
+    Ok(out)
+}
+
+/// Places a sealed enforcement repository and publishes its diagnostic file and its index: the
+/// publication step of `DatePlan::publish_enforcement`. `write_index` writes the index bytes into
+/// the staged index file.
+fn place_enforcement(
+    mut staged: StagedRepository,
+    path: &Path,
+    diagnostic: &[u8],
+    write_index: impl Fn(&mut fs::File) -> Result<()>,
+    hook: impl Fn(&str) -> Result<()>,
+) -> Result<()> {
+    let mut diagnostic_path = staged.final_path.as_os_str().to_os_string();
+    diagnostic_path.push(".label-date-applied.json");
+    let diagnostic_path = PathBuf::from(diagnostic_path);
+    let mut owned_files: Vec<PathBuf> = Vec::new();
+    let result = (|| -> Result<()> {
+        for (index, destination) in [diagnostic_path.as_path(), path].into_iter().enumerate() {
+            let mut temporary = destination.as_os_str().to_os_string();
+            temporary.push(format!(".tmp.{}", std::process::id()));
+            let temporary = PathBuf::from(temporary);
+            let mut file = OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&temporary)
+                .with_context(|| format!("cannot stage {}", destination.display()))?;
+            owned_files.push(temporary);
+            if index == 0 {
+                file.write_all(diagnostic)?;
+            } else {
+                write_index(&mut file)?;
+            }
+            file.sync_all()?;
+        }
+        fs::create_dir(&staged.final_path)
+            .with_context(|| format!("cannot reserve {}", staged.final_path.display()))?;
+        if let Err(error) = hook("after_reserve") {
+            return match fs::remove_dir(&staged.final_path) {
+                Ok(()) => Err(error),
+                Err(cleanup) => Err(error).context(format!(
+                    "cannot recover reservation {}: {cleanup}",
+                    staged.final_path.display()
+                )),
+            };
+        }
+        // A different process could replace our empty reservation with its own empty directory.
+        if let Err(error) = fs::rename(&staged.owned, &staged.final_path) {
+            let cleanup = fs::remove_dir(&staged.final_path);
+            return Err(error).context(format!(
+                "cannot place repository {}; reservation cleanup: {:?}",
+                staged.final_path.display(),
+                cleanup.err()
+            ));
+        }
+        staged.owned = staged.final_path.clone();
+        hook("after_place")?;
+        fs::hard_link(&owned_files[0], &diagnostic_path)
+            .with_context(|| format!("cannot publish {}", diagnostic_path.display()))?;
+        owned_files.push(diagnostic_path.clone());
+        fs::remove_file(&owned_files[0])
+            .with_context(|| format!("cannot remove {}", owned_files[0].display()))?;
+        fs::hard_link(&owned_files[1], path)
+            .with_context(|| format!("cannot publish date index {}", path.display()))?;
+        owned_files.push(path.to_path_buf());
+        fs::remove_file(&owned_files[1])
+            .with_context(|| format!("cannot remove {}", owned_files[1].display()))?;
+        Ok(())
+    })();
+    if let Err(error) = result {
+        let mut remaining = Vec::new();
+        for file in owned_files.iter().rev() {
+            if fs::remove_file(file).is_err() && file.exists() {
+                remaining.push(file.display().to_string());
+            }
+        }
+        if fs::remove_dir_all(&staged.owned).is_err() && staged.owned.exists() {
+            remaining.push(staged.owned.display().to_string());
+        } else {
+            staged.armed = false;
+        }
+        return Err(error).context(format!("recovery left paths: {remaining:?}"));
+    }
+    staged.armed = false;
+    eprintln!("date index: {}", path.display());
+    Ok(())
+}
+
+/// The lists of the label date report (`DatePlan::label_date_report`), filled one revision after
+/// another in the order of the revisions.
+#[derive(Default)]
+struct LabelReport {
+    entries: Vec<Value>,
+    deferred: Vec<Value>,
+    llm_entries: Vec<Value>,
+}
+
+impl LabelReport {
+    /// Adds the rows of one summarized revision.
+    fn add(&mut self, dataset: &str, revision: &Revision) -> Result<()> {
+        let evidence = &revision.date_evidence;
+        if evidence["decision"] == "label-date-after-next-revision" {
+            self.deferred.push(json!({
+                "dataset": dataset,
+                "identity": revision.identity,
+                "revision": revision.revision,
+                "promulgation_date": revision.promulgation_date,
+                "label_date": evidence["label_date"],
+                "next_revision": evidence["next_revision"],
+                "next_promulgation_date": evidence["next_promulgation_date"],
+                "attributed_label": evidence["attributed_label"],
+            }));
+        }
+        // A label date that an LLM judgment selected is reported too (user decision, comment
+        // 6599299359 item 4; compiler#2). The list exists only in a plan built with a ledger.
+        let judgment = &evidence["llm_judgment"];
+        if revision.status.as_deref() == Some("llm") && judgment["outcome"] == "label_date" {
+            self.llm_entries.push(json!({
+                "dataset": dataset,
+                "identity": revision.identity,
+                "revision": revision.revision,
+                "promulgation_date": revision.promulgation_date,
+                "label_date": revision.enforcement_date,
+                "section_label": judgment["section_label"],
+                "quote": judgment["quote"],
+            }));
+        }
+        // The report follows the final state: a label date that a hold made unresolved (the
+        // guard of r24, the gate, or the repeal-before-effective rule) is no applied date.
+        if revision.status.as_deref() != Some("confirmed")
+            || evidence["decision"] != "single-label-date-priority-20261103"
+            || evidence["applied_side"] != "label"
+        {
+            return Ok(());
+        }
+        let day = |text: Option<&str>| {
+            text.and_then(|text| compact_date(&text.replace('-', "")))
+                .context("label date report needs valid dates")
+        };
+        let promulgation = day(revision.promulgation_date.as_deref())?;
+        let label = day(evidence["label_date"].as_str())?;
+        self.entries.push(json!({
+            "dataset": dataset,
+            "identity": revision.identity,
+            "revision": revision.revision,
+            "promulgation_date": iso(promulgation),
+            "label_date": iso(label),
+            "days_after_promulgation": (label - promulgation).whole_days(),
+            "attributed_label": evidence["attributed_label"],
+        }));
+        Ok(())
+    }
+
+    /// The report value. Each list is sorted by identity and revision; rows with the same keys
+    /// keep the order of the revisions.
+    fn finish(mut self, basis: &str, dataset: &str, llm: bool) -> Value {
+        for list in [&mut self.entries, &mut self.deferred, &mut self.llm_entries] {
+            list.sort_by(|a, b| {
+                (a["identity"].as_str(), a["revision"].as_str())
+                    .cmp(&(b["identity"].as_str(), b["revision"].as_str()))
+            });
+        }
+        let mut report = json!({
+            "schema_version": 1,
+            "basis": basis,
+            "dataset": dataset,
+            "decision": "single-label-date-priority-20261103",
+            "label_date_applied": self.entries,
+            "label_date_unresolved_after_next_revision": self.deferred,
+        });
+        if llm {
+            report["llm_label_date_applied"] = json!(self.llm_entries);
+        }
+        report
+    }
+}
+
 /// Verifies every Git body reference with two Git processes in total.
 ///
 /// One `rev-list` proves reachability of all commits. One `cat-file --batch` resolves each
 /// `commit:path`, so the cost stays linear in the number of references.
 fn verify_git_bodies(output: &Path, head: &str, references: &[&Value]) -> Result<()> {
+    verify_git_body_list(output, head, references.len(), |index| {
+        Ok(references[index].clone())
+    })
+}
+
+/// `verify_git_bodies` for `count` references that `reference` gives one at a time, so the
+/// references need not sit in memory together (compiler#44).
+fn verify_git_body_list(
+    output: &Path,
+    head: &str,
+    count: usize,
+    reference: impl Fn(usize) -> Result<Value> + Sync,
+) -> Result<()> {
     let reachable = String::from_utf8(git(output, &["rev-list", head])?)?;
     let reachable: std::collections::HashSet<&str> = reachable.lines().collect();
-    let mut specs = Vec::with_capacity(references.len());
-    for body in references {
+    for index in 0..count {
+        let body = reference(index)?;
         let commit = body["commit_sha"].as_str().unwrap();
         ensure!(reachable.contains(commit), "unreachable body commit");
         let path = body["path"].as_str().unwrap();
         ensure!(!path.contains('\n'), "body path contains a line break");
-        specs.push(format!("{commit}:{path}\n"));
     }
+    let reference = &reference;
     let mut child = Command::new("git")
         .arg("--git-dir")
         .arg(output)
@@ -9504,14 +9640,21 @@ fn verify_git_bodies(output: &Path, head: &str, references: &[&Value]) -> Result
         std::io::BufReader::new(child.stdout.take().context("git stdout is unavailable")?);
     let checked = std::thread::scope(|scope| -> Result<()> {
         let writer = scope.spawn(move || -> std::io::Result<()> {
-            for spec in &specs {
+            for index in 0..count {
+                let body = reference(index).map_err(std::io::Error::other)?;
+                let spec = format!(
+                    "{}:{}\n",
+                    body["commit_sha"].as_str().unwrap(),
+                    body["path"].as_str().unwrap()
+                );
                 stdin.write_all(spec.as_bytes())?;
             }
             Ok(())
         });
         let result = (|| -> Result<()> {
             let mut header = String::new();
-            for body in references {
+            for index in 0..count {
+                let body = reference(index)?;
                 header.clear();
                 ensure!(
                     stdout.read_line(&mut header)? > 0,
@@ -22124,6 +22267,110 @@ mod llm_tests {
         let plain = without(std::slice::from_ref(&named));
         let ledger = cross_ledger(&plain, &[(0, "2007-10-31", None, "cross-sentence")], None);
         assert!(DatePlan::new_with("ordinances", true, vec![named], Some(&ledger)).is_err());
+    }
+
+    #[test]
+    fn cross_check_repeal_refs_merge() {
+        let mut sources = Vec::new();
+        for identity in ["1", "2"] {
+            let mut earlier = dated("700109", "20240101", "20241231");
+            let mut repeal = source(
+                "700110",
+                "20240601",
+                "20240701",
+                "폐지",
+                "부칙\n이 조례는 2024년 7월 1일부터 시행한다.",
+            );
+            for item in [&mut earlier, &mut repeal] {
+                item.identity = identity.into();
+                item.canonical_path = format!("{identity}.md");
+                item.source_path = format!("{identity}-{}.xml", item.revision);
+            }
+            sources.extend([earlier, repeal]);
+        }
+        let plain = without(&sources);
+        let ledger = cross_ledger(
+            &plain,
+            &[
+                (1, "2024-06-01", None, "cross-sentence"),
+                (3, "2024-06-01", None, "cross-sentence"),
+            ],
+            None,
+        );
+        let checked = DatePlan::from_sources_checked(
+            "ordinances",
+            true,
+            || Ok(sources.clone().into_iter().map(Ok)),
+            false,
+            Some(&ledger),
+        )
+        .unwrap();
+        assert_eq!(
+            checked.llm.as_ref().unwrap()["cross_check_repeal_refs"]
+                .as_array()
+                .unwrap()
+                .len(),
+            2
+        );
+        disk_plan_tests::compare_with("ordinances", sources, Some(&ledger));
+        let mut earlier = source(
+            "700111",
+            "20240101",
+            "99991231",
+            "일부개정",
+            "부칙 (2020.1.1.) 이 조례는 공포한 날부터 시행한다.\n부칙 (2024.1.1.) 이 조례는 2024년 12월 31일부터 시행한다. 다만, 제3조는 2025년 1월 1일부터 시행한다.",
+        );
+        let mut repeal = source(
+            "700112",
+            "20240601",
+            "20240701",
+            "폐지",
+            "부칙\n이 조례는 공포한 날부터 시행한다. 다만, 제3조는 2024년 7월 1일부터 시행한다.",
+        );
+        earlier.canonical_path = "r.md".into();
+        repeal.canonical_path = "r.md".into();
+        earlier.xml = "<LawService><공포번호>700111</공포번호><조문><조><조내용>본문</조내용></조></조문><부칙><부칙공포일자>20240101</부칙공포일자><부칙내용>부칙 (2020.1.1.) 이 조례는 공포한 날부터 시행한다.\n부칙 (2024.1.1.) 이 조례는 2024년 12월 31일부터 시행한다. 다만, 제3조는 2025년 1월 1일부터 시행한다.</부칙내용></부칙></LawService>".as_bytes().to_vec();
+        let sources = vec![earlier, repeal];
+        let plain = without(&sources);
+        let ledger = cross_ledger(&plain, &[(1, "2024-06-01", None, "cross-sentence")], None);
+        let first = DatePlan::from_sources_excluding(
+            "ordinances",
+            true,
+            sources.clone().into_iter().map(Ok),
+            false,
+            Some(&ledger),
+            &BTreeSet::new(),
+            &BTreeSet::new(),
+        )
+        .unwrap();
+        assert!(
+            first
+                .llm
+                .as_ref()
+                .unwrap()
+                .get("cross_check_repeal_refs")
+                .is_some(),
+            "{}",
+            serde_json::to_string_pretty(&first.revisions).unwrap()
+        );
+        assert!(!first.rule2_withdrawn().is_empty());
+        let final_plan = DatePlan::from_sources_checked(
+            "ordinances",
+            true,
+            || Ok(sources.clone().into_iter().map(Ok)),
+            false,
+            Some(&ledger),
+        )
+        .unwrap();
+        assert!(
+            final_plan
+                .llm
+                .as_ref()
+                .unwrap()
+                .get("cross_check_repeal_refs")
+                .is_none()
+        );
+        disk_plan_tests::compare_with("ordinances", sources, Some(&ledger));
     }
 
     #[test]

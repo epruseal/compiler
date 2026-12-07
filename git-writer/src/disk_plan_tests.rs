@@ -1,0 +1,215 @@
+use super::*;
+
+fn source(identity: &str, revision: u64) -> SourceRevision {
+    SourceRevision {
+        identity: identity.into(), revision: revision.to_string(), name: "test".into(),
+        category: "조례".into(), canonical_path: format!("{identity}.md"),
+        source_path: format!("{identity}-{revision}.xml"),
+        xml: "<LawService><조문><조><조내용>본문</조내용></조></조문><부칙><부칙내용>이 조례는 공포한 날부터 시행한다.</부칙내용></부칙></LawService>".as_bytes().to_vec(),
+        promulgation: "20240101".into(), enforcement: "20240101".into(),
+        amendment: "제정".into(), repeal: false, markdown: b"---\nname: test\n---\nbody\n".to_vec(),
+        secondary_name: String::new(), secondary_number: 0, serial: revision,
+        copy_priority: 0, copy_conflict: None,
+    }
+}
+
+fn build<'a>(sources: &[SourceRevision], output: &'a Path, index: &'a Path, dataset: &'a str) -> EnforcementBuild<'a> {
+    EnforcementBuild {
+        dataset, output, index, readme: b"test\n", llm: None, fixed_point: dataset == "ordinances",
+        sources: sources.iter().map(|source| ListedSource {
+            identity: source.identity.clone(), revision: source.revision.clone(), sha256: sha256(&source.xml),
+        }).collect(),
+        list_error: None, unparsable: Vec::new(),
+        manifest: json!({"schema_version":1,"head_commit_sha":""}),
+    }
+}
+
+fn compare(dataset: &str, sources: Vec<SourceRevision>) {
+    compare_with(dataset, sources, None);
+}
+
+pub(super) fn compare_with(dataset: &str, sources: Vec<SourceRevision>, ledger: Option<&crate::llm_ledger::LlmLedger>) {
+    let temp = tempfile::tempdir().unwrap();
+    let old = temp.path().join("old.git");
+    let new = temp.path().join("new.git");
+    let old_index = temp.path().join("old.json");
+    let new_index = temp.path().join("new.json");
+    let mut reference = DatePlan::from_sources_checked(dataset, true,
+        || Ok(sources.clone().into_iter().map(Ok)), false, ledger).unwrap();
+    let (head, staged) = reference.replay(&old, b"test\n").unwrap();
+    reference.publish_enforcement(staged, &head, &old_index,
+        json!({"schema_version":1,"head_commit_sha":head})).unwrap();
+    let read = |number: usize| Ok((sources[number].clone(), None));
+    let mut record = RunRecord::default();
+    let mut input = build(&sources, &new, &new_index, dataset);
+    input.llm = ledger;
+    build_enforcement(input, &read, &mut record).unwrap();
+    assert_eq!(fs::read(&old_index).unwrap(), fs::read(&new_index).unwrap(), "{dataset} manifest");
+    assert_eq!(fs::read(old.join("HEAD")).unwrap(), fs::read(new.join("HEAD")).unwrap());
+    assert_eq!(fs::read(temp.path().join("old.git.label-date-applied.json")).unwrap(),
+        fs::read(temp.path().join("new.git.label-date-applied.json")).unwrap());
+    let files = |root: &Path| fs::read_dir(root).unwrap().map(|entry| entry.unwrap().file_name()).collect::<Vec<_>>();
+    assert!(!files(temp.path()).iter().any(|name| name.to_string_lossy().contains(".plan-")));
+    let measured = record.value();
+    assert!(measured["compiler_max_rss_kib"].as_i64().unwrap() > 0);
+    assert!(measured["plan_store_max_bytes"].as_u64().unwrap() > 0);
+    assert!(!record.plan_store.as_ref().unwrap().exists());
+    assert!(!record.staging.as_ref().unwrap().exists());
+}
+
+#[test]
+fn partitioned_plan_matches_full_plan() {
+    for dataset in ["laws", "admrules", "ordinances"] {
+        compare(dataset, vec![source("1", 1), source("2", 2)]);
+    }
+}
+
+#[test]
+fn identity_order_does_not_change_plan() {
+    compare("ordinances", vec![source("2", 1), source("1", 2), source("2", 3)]);
+}
+
+#[test]
+fn equal_sort_keys_keep_source_order() {
+    let mut sources = vec![source("1", 1), source("1", 1)];
+    sources[0].secondary_name = "same".into();
+    sources[1].secondary_name = "same".into();
+    compare("ordinances", sources);
+}
+
+#[test]
+fn shared_path_body_keeps_first_commit() {
+    let mut sources = vec![source("1", 1), source("2", 2)];
+    sources[1].canonical_path = sources[0].canonical_path.clone();
+    compare("ordinances", sources);
+}
+
+#[test]
+fn plan_store_is_exclusive_sibling() {
+    let temp = tempfile::tempdir().unwrap();
+    let output = temp.path().join("out.git");
+    let path = plan_store_path(&output).unwrap();
+    assert_eq!(path.parent(), output.parent());
+    let hook = |_: &str| Ok(());
+    let mut store = PlanStore::create(path.clone(), &hook).unwrap();
+    assert!(PlanStore::create(path.clone(), &hook).is_err());
+    assert!(path.exists());
+    store.remove().unwrap();
+}
+
+#[test]
+fn failure_removes_own_paths() {
+    for stage in ["store-write", "index", "source-change", "resolve", "replay"] {
+        let temp = tempfile::tempdir().unwrap();
+        let prior = temp.path().join(".out.git.plan-prior");
+        fs::create_dir(&prior).unwrap();
+        let output = temp.path().join("out.git");
+        let index = temp.path().join("index.json");
+        let sources = vec![source("1", 1)];
+        let read = |number: usize| {
+            anyhow::ensure!(stage != "resolve", "injected source error");
+            let mut source = sources[number].clone();
+            if stage == "source-change" { source.xml.push(b' '); }
+            Ok((source, None))
+        };
+        let hook = |at: &str| { anyhow::ensure!(at != stage, "injected {stage}"); Ok(()) };
+        let mut record = RunRecord::default();
+        assert!(build_enforcement_with(build(&sources, &output, &index, "ordinances"), &read, &mut record, &hook).is_err());
+        assert!(!output.exists());
+        assert!(!index.exists());
+        assert!(!record.plan_store.as_ref().unwrap().exists());
+        if let Some(staging) = record.staging.as_ref() { assert!(!staging.exists()); }
+        assert!(record.value()["compiler_max_rss_kib"].as_i64().unwrap() > 0);
+        assert!(record.value()["plan_store_max_bytes"].is_u64());
+        assert!(prior.exists());
+    }
+}
+
+#[test]
+fn staging_collision_keeps_previous_paths() {
+    let temp = tempfile::tempdir().unwrap();
+    let output = temp.path().join("out.git");
+    let index = temp.path().join("index.json");
+    let staging = BareRepoWriter::staging_path(&output).unwrap();
+    fs::create_dir(&staging).unwrap();
+    fs::write(staging.join("previous"), b"keep").unwrap();
+    let sources = vec![source("1", 1)];
+    let read = |number: usize| Ok((sources[number].clone(), None));
+    let mut record = RunRecord::default();
+    assert!(build_enforcement(build(&sources, &output, &index, "ordinances"), &read, &mut record).is_err());
+    assert_eq!(fs::read(staging.join("previous")).unwrap(), b"keep");
+    assert!(!record.plan_store.unwrap().exists());
+    assert!(!output.exists());
+    assert!(!index.exists());
+}
+
+#[test]
+fn first_error_matches_full_plan() {
+    for dataset in ["laws", "admrules", "ordinances"] {
+        let temp = tempfile::tempdir().unwrap();
+        let output = temp.path().join("out.git");
+        let index = temp.path().join("index.json");
+        let sources = vec![source("2", 1), source("1", 2), source("3", 3)];
+        let read = |number: usize| -> Result<(SourceRevision, Option<Prepared>)> {
+            anyhow::ensure!(number != 1, "first read error");
+            anyhow::ensure!(number != 2, "later read error");
+            Ok((sources[number].clone(), None))
+        };
+        let expected = DatePlan::from_sources_with(dataset, true,
+            (0..sources.len()).map(|number| read(number).map(|(source, _)| source)), false, None)
+            .err().unwrap();
+        let mut record = RunRecord::default();
+        let found = build_enforcement(build(&sources, &output, &index, dataset), &read, &mut record).unwrap_err();
+        assert_eq!(format!("{found:#}"), format!("{expected:#}"));
+        assert!(!output.exists());
+        for read_error in [false, true] {
+            let read = |number: usize| -> Result<(SourceRevision, Option<Prepared>)> {
+                let source = sources[number].clone();
+                let mut prepared = Prepared::resolve(dataset, &source);
+                if number == 0 {
+                    prepared.occurrence.as_mut().unwrap().status = "invalid".into();
+                }
+                if number == 1 {
+                    if read_error { anyhow::bail!("read before validation"); }
+                    prepared.occurrence = Err(anyhow::anyhow!("resolve before validation"));
+                }
+                Ok((source, Some(prepared)))
+            };
+            let expected = DatePlan::from_prepared(dataset, true,
+                (0..sources.len()).map(|number| read(number).map(|(source, prepared)| (source, prepared.unwrap())))).err().unwrap();
+            let mut record = RunRecord::default();
+            let found = build_enforcement(build(&sources, &output, &index, dataset), &read, &mut record).unwrap_err();
+            assert_eq!(format!("{found:#}"), format!("{expected:#}"));
+        }
+        let read = |number: usize| {
+            let source = sources[number].clone();
+            let mut prepared = Prepared::resolve(dataset, &source);
+            prepared.occurrence.as_mut().unwrap().status = "invalid".into();
+            Ok((source, Some(prepared)))
+        };
+        let expected = DatePlan::from_prepared(dataset, true,
+            (0..sources.len()).map(|number| read(number).map(|(source, prepared)| (source, prepared.unwrap())))).err().unwrap();
+        let found = build_enforcement(build(&sources, &output, &index, dataset), &read, &mut RunRecord::default()).unwrap_err();
+        assert_eq!(format!("{found:#}"), format!("{expected:#}"));
+    }
+}
+
+#[test]
+fn resource_record_is_written() {
+    let record = RunRecord::default().value();
+    assert!(record["compiler_max_rss_kib"].as_i64().unwrap() > 0);
+    assert!(record["children_max_rss_kib"].is_i64());
+    assert_eq!(record["plan_store_max_bytes"], 0);
+    compare("ordinances", vec![source("1", 1)]);
+    let temp = tempfile::tempdir().unwrap();
+    let output = temp.path().join("out.git");
+    let index = temp.path().join("index.json");
+    let sources = vec![source("1", 1)];
+    let read = |_: usize| -> Result<(SourceRevision, Option<Prepared>)> { anyhow::bail!("read failure") };
+    let mut failed = RunRecord::default();
+    assert!(build_enforcement(build(&sources, &output, &index, "ordinances"), &read, &mut failed).is_err());
+    let value = failed.value();
+    assert!(value["compiler_max_rss_kib"].as_i64().unwrap() > 0);
+    assert!(value["children_max_rss_kib"].is_i64());
+    assert!(value["plan_store_max_bytes"].is_u64());
+}

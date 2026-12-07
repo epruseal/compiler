@@ -910,6 +910,7 @@ mod proviso_main_date_tests {
         assert!(plan.replay_violations().is_empty() && plan.rule2_withdrawn().is_empty());
         assert!(!own_addendum_applied(found(&plan, "200")));
         assert!(!decided(found(&plan, "400")));
+        disk_plan_tests::compare_with("ordinances", sources, Some(&llm));
     }
 
     /// The 804765 form of rule 1 with a proviso in its last labelled section.
