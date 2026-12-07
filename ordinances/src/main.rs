@@ -7,7 +7,8 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context, Result};
 use clap::Parser;
 use git_writer::date_index::{
-    DatePlan, PATH_REVISION_PREFIX, SourceRevision, repeal_and_enact_is_repeal, without_nul,
+    DatePlan, EnforcementBuild, ListedSource, PATH_REVISION_PREFIX, RunRecord, SourceRevision,
+    build_enforcement, repeal_and_enact_is_repeal, sha256, without_nul,
 };
 use git_writer::llm_ledger::LlmLedger;
 use git_writer::{
@@ -172,6 +173,12 @@ fn run(cli: Cli) -> Result<()> {
             .context("--commit-date-basis enforcement requires --manifest <path>")?;
         if cli.tree {
             anyhow::bail!("enforcement requires bare repository output");
+        }
+        if !cli.validate {
+            let mut record = RunRecord::default();
+            let result = compile_enforcement(&cli, manifest, &mut record);
+            record.emit();
+            return result;
         }
         let destination = if cli.validate {
             manifest.to_path_buf()
@@ -436,6 +443,224 @@ fn copy_difference(kept: &[u8], other: &[u8]) -> Result<Option<String>> {
         .or_else(|| other.get(first))
         .map_or("document", |(path, _)| path.as_str());
     Ok(Some(format!("content differs at {field}")))
+}
+
+struct SourceDescriptor {
+    path: PathBuf,
+    ordinance: Ordinance,
+    priority: u8,
+    hash: String,
+    serial: String,
+    canonical_path: String,
+    conflict: Option<String>,
+}
+
+impl SourceDescriptor {
+    fn read(&self, cache: &Path) -> Result<SourceRevision> {
+        let key = self
+            .path
+            .file_stem()
+            .and_then(|name| name.to_str())
+            .unwrap_or("");
+        let (xml, ordinance) = load_ordinance(&self.path, key)?;
+        anyhow::ensure!(
+            sha256(&xml) == self.hash,
+            "source changed: {}",
+            self.path.display()
+        );
+        let repeal = ordinance.is_repeal()
+            && (ordinance.amendment != "폐지제정" || repeal_and_enact_is_repeal(&xml));
+        Ok(SourceRevision {
+            identity: ordinance.id.clone(),
+            revision: self.serial.clone(),
+            name: ordinance.name.clone(),
+            category: ordinance.ordinance_type.clone(),
+            canonical_path: self.canonical_path.clone(),
+            source_path: self
+                .path
+                .strip_prefix(cache)?
+                .to_string_lossy()
+                .into_owned(),
+            promulgation: ordinance.prom_date_raw.clone(),
+            enforcement: ordinance.effective_date_raw.clone(),
+            amendment: ordinance.amendment.clone(),
+            repeal,
+            markdown: render_markdown(&ordinance).into_bytes(),
+            xml,
+            secondary_name: String::new(),
+            secondary_number: 0,
+            serial: ordinance.serial.parse().unwrap_or(u64::MAX),
+            copy_priority: self.priority,
+            copy_conflict: self.conflict.clone(),
+        })
+    }
+
+    fn bytes(&self) -> Result<Vec<u8>> {
+        let bytes = fs::read(&self.path)
+            .with_context(|| format!("failed to read {}", self.path.display()))?;
+        anyhow::ensure!(
+            sha256(&bytes) == self.hash,
+            "source changed: {}",
+            self.path.display()
+        );
+        Ok(bytes)
+    }
+}
+
+fn list_date_sources(cache: &Path, limit: Option<usize>) -> Result<Vec<SourceDescriptor>> {
+    let mut files = read_xml_files(cache)?;
+    if let Some(limit) = limit {
+        files.truncate(limit);
+    }
+    let mut parsed: Vec<SourceDescriptor> = Vec::new();
+    let mut primary: BTreeMap<String, (u8, usize)> = BTreeMap::new();
+    let mut copies: BTreeMap<String, Vec<usize>> = BTreeMap::new();
+    for path in files {
+        let key = path
+            .file_stem()
+            .and_then(|name| name.to_str())
+            .unwrap_or("");
+        let (xml, mut ordinance) = load_ordinance(&path, key)?;
+        let history = path.parent() == Some(&cache.join("history"));
+        if history {
+            anyhow::ensure!(
+                ordinance.serial == key,
+                "history source serial mismatch: {}",
+                path.display()
+            );
+        }
+        if !matches!(
+            ordinance.ordinance_type.as_str(),
+            "조례" | "규칙" | "훈령" | "예규" | "고시" | "의회규칙"
+        ) {
+            continue;
+        }
+        let priority = if history {
+            2
+        } else if key == ordinance.serial {
+            1
+        } else {
+            0
+        };
+        let serial = if ordinance.serial.is_empty() {
+            format!("{PATH_REVISION_PREFIX}{}", path.display())
+        } else {
+            ordinance.serial.clone()
+        };
+        if let Some((_, index)) = primary.get(&serial) {
+            anyhow::ensure!(
+                parsed[*index].ordinance.id == ordinance.id,
+                "duplicate source serial has different identities"
+            );
+        }
+        if primary
+            .get(&serial)
+            .is_none_or(|(previous, _)| priority >= *previous)
+        {
+            primary.insert(serial.clone(), (priority, parsed.len()));
+        }
+        copies.entry(serial.clone()).or_default().push(parsed.len());
+        ordinance.body = String::new();
+        ordinance.articles = Vec::new();
+        ordinance.source_errors = Vec::new();
+        ordinance.source_fields = Vec::new();
+        ordinance.addenda = Vec::new();
+        ordinance.attachments = Vec::new();
+        ordinance.field = String::new();
+        ordinance.department = String::new();
+        parsed.push(SourceDescriptor {
+            path,
+            ordinance,
+            priority,
+            hash: sha256(&xml),
+            serial,
+            canonical_path: String::new(),
+            conflict: None,
+        });
+    }
+    let mut merged = BTreeSet::new();
+    for (serial, indexes) in &copies {
+        let kept = primary[serial].1;
+        let mut note = None;
+        for index in indexes.iter().copied().filter(|index| *index != kept) {
+            let kept_bytes = parsed[kept].bytes()?;
+            let other_bytes = parsed[index].bytes()?;
+            if kept_bytes == other_bytes {
+                continue;
+            }
+            match copy_difference(&kept_bytes, &other_bytes)? {
+                None => {
+                    merged.insert(index);
+                }
+                Some(found) => {
+                    note.get_or_insert(found);
+                }
+            }
+        }
+        if let Some(note) = note {
+            for index in indexes.iter().filter(|index| !merged.contains(index)) {
+                parsed[*index].conflict = Some(note.clone());
+            }
+        }
+    }
+    let mut registry = PathRegistry::new();
+    let mut paths = BTreeMap::new();
+    for (serial, (_, index)) in primary {
+        paths.insert(
+            serial,
+            ordinance_path(&parsed[index].ordinance, &mut registry)
+                .to_string_lossy()
+                .replace('\\', "/"),
+        );
+    }
+    Ok(parsed
+        .into_iter()
+        .enumerate()
+        .filter(|(index, _)| !merged.contains(index))
+        .map(|(_, mut source)| {
+            source.canonical_path = paths[&source.serial].clone();
+            source
+        })
+        .collect())
+}
+
+fn compile_enforcement(cli: &Cli, manifest: &Path, record: &mut RunRecord) -> Result<()> {
+    DatePlan::check_destination(&cli.output, Some(manifest), true)?;
+    let ledger = cli
+        .llm_ledger
+        .as_deref()
+        .map(|ops| LlmLedger::read(ops, "ordinances"))
+        .transpose()?;
+    let sources = list_date_sources(&cli.cache_dir, cli.limit)?;
+    let listed = sources
+        .iter()
+        .map(|source| ListedSource {
+            identity: source.ordinance.id.clone(),
+            revision: source.serial.clone(),
+            sha256: source.hash.clone(),
+        })
+        .collect();
+    let read = |number: usize| {
+        sources[number]
+            .read(&cli.cache_dir)
+            .map(|source| (source, None))
+    };
+    build_enforcement(
+        EnforcementBuild {
+            dataset: "ordinances",
+            output: &cli.output,
+            index: manifest,
+            readme: REPOSITORY_README,
+            llm: ledger.as_ref(),
+            fixed_point: true,
+            sources: listed,
+            list_error: None,
+            unparsable: Vec::new(),
+            manifest: serde_json::json!({"schema_version":1,"head_commit_sha":""}),
+        },
+        &read,
+        record,
+    )
 }
 
 fn date_sources(
@@ -1860,6 +2085,94 @@ mod tests {
     use std::process::Command;
 
     use super::*;
+
+    #[test]
+    fn partitioned_plan_matches_full_plan() {
+        let temp = tempfile::tempdir().unwrap();
+        let cache = temp.path().join("cache");
+        fs::create_dir(&cache).unwrap();
+        fs::write(cache.join("123.xml"), "<Ordin><자치법규ID>2000111</자치법규ID><자치법규일련번호>123</자치법규일련번호><자치법규명>서울특별시 테스트 조례</자치법규명><자치법규종류>C0001</자치법규종류><지자체기관명>서울특별시</지자체기관명><공포일자>20240504</공포일자><시행일자>20240504</시행일자><조문내용>제1조 목적</조문내용><부칙><부칙내용>이 조례는 공포한 날부터 시행한다.</부칙내용></부칙></Ordin>").unwrap();
+        for with_ledger in [false, true] {
+            let root = temp
+                .path()
+                .join(if with_ledger { "ledger" } else { "plain" });
+            fs::create_dir(&root).unwrap();
+            let ops = root.join("ops");
+            fs::create_dir_all(ops.join("ledger")).unwrap();
+            fs::write(ops.join("ledger/ordinances.json"), serde_json::to_vec(&serde_json::json!({
+            "schema_version":1,"dataset":"ordinances",
+            "policy":{"model":"m","effort":"default","prompt_version":"p","runner_version":"r2"},
+            "protected_list_sha256":null,"entries":[]
+        })).unwrap()).unwrap();
+            let ledger = with_ledger.then(|| LlmLedger::read(&ops, "ordinances").unwrap());
+            let old_index = root.join("old.json");
+            let old_output = root.join("old.git");
+            let mut dates = DatePlan::from_sources_checked(
+                "ordinances",
+                true,
+                || date_sources(&cache, None),
+                false,
+                ledger.as_ref(),
+            )
+            .unwrap();
+            let (head, staged) = dates.replay(&old_output, REPOSITORY_README).unwrap();
+            dates
+                .publish_enforcement(
+                    staged,
+                    &head,
+                    &old_index,
+                    serde_json::json!({"schema_version":1,"head_commit_sha":head}),
+                )
+                .unwrap();
+            let new_index = root.join("new.json");
+            let mut cli = Cli::parse_from([
+                "compiler",
+                cache.to_str().unwrap(),
+                "--output",
+                root.join("new.git").to_str().unwrap(),
+                "--manifest",
+                new_index.to_str().unwrap(),
+                "--commit-date-basis",
+                "enforcement",
+            ]);
+            if with_ledger {
+                cli.llm_ledger = Some(ops);
+            }
+            run(cli).unwrap();
+            assert_eq!(fs::read(old_index).unwrap(), fs::read(new_index).unwrap());
+            assert_eq!(
+                fs::read(root.join("old.git.label-date-applied.json")).unwrap(),
+                fs::read(root.join("new.git.label-date-applied.json")).unwrap()
+            );
+        }
+    }
+
+    #[test]
+    fn source_change_is_rejected_in_copy_comparison_and_reread() {
+        let temp = tempfile::tempdir().unwrap();
+        let cache = temp.path();
+        let path = cache.join("123.xml");
+        fs::write(&path, "<Ordin><자치법규ID>1</자치법규ID><자치법규일련번호>123</자치법규일련번호><자치법규명>서울특별시 조례</자치법규명><자치법규종류>C0001</자치법규종류><지자체기관명>서울특별시</지자체기관명><조문내용>본문</조문내용></Ordin>").unwrap();
+        let sources = list_date_sources(cache, None).unwrap();
+        let mut changed = fs::read(&path).unwrap();
+        changed.push(b' ');
+        fs::write(&path, changed).unwrap();
+        assert!(
+            sources[0]
+                .bytes()
+                .unwrap_err()
+                .to_string()
+                .contains("source changed")
+        );
+        assert!(
+            sources[0]
+                .read(cache)
+                .err()
+                .unwrap()
+                .to_string()
+                .contains("source changed")
+        );
+    }
 
     #[test]
     fn parses_code_type_and_jurisdiction() {
