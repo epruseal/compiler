@@ -900,6 +900,7 @@ mod own_addendum_tests {
             plain("300", "20070625", "20070701")];
         assert!(!violations(&built(&sources, true, &[])).is_empty());
         assert!(violations(&checked(&sources)).is_empty());
+        disk_plan_tests::check_fixed_point_injection(sources.clone());
         disk_plan_tests::compare_with("ordinances", sources, None);
     }
 

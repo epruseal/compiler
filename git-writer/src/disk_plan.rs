@@ -522,7 +522,11 @@ impl<'a> DiskPlan<'a> {
         // P2. The ranks and the checks of the whole plan; with `fixed_point` the loop of
         // `DatePlan::from_sources_checked`.
         let order = loop {
+            #[cfg(test)]
+            disk_plan_tests::before_rank(self);
             let order = self.rank_and_validate()?;
+            #[cfg(test)]
+            disk_plan_tests::after_rank(self, &order)?;
             if !fixed_point {
                 break order;
             }

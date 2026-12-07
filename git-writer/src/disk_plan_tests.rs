@@ -1,5 +1,113 @@
 use super::*;
 
+thread_local! {
+    static INJECTION: std::cell::RefCell<Option<(bool, usize)>> = const { std::cell::RefCell::new(None) };
+}
+
+pub(super) fn before_rank(plan: &mut DiskPlan<'_>) {
+    INJECTION.with(|state| {
+        let mut state = state.borrow_mut();
+        let Some((invalid, round)) = state.as_mut() else {
+            return;
+        };
+        *round += 1;
+        if *round != 2 {
+            return;
+        }
+        if *invalid {
+            plan.rows[0].flags &= !VALID_DATES;
+        } else {
+            let row = plan.rows.last_mut().unwrap();
+            row.promulgation = None;
+            row.event = Some("2007-07-01".into());
+        }
+    });
+}
+
+pub(super) fn after_rank(plan: &DiskPlan<'_>, order: &[u32]) -> Result<()> {
+    INJECTION.with(|state| {
+        let state = state.borrow();
+        let Some((invalid, round)) = *state else {
+            return Ok(());
+        };
+        if round == 1 && !invalid {
+            let a = plan.rows.len() as u32 - 3;
+            let b = a + 1;
+            anyhow::ensure!(
+                order.iter().position(|source| *source == b)
+                    < order.iter().position(|source| *source == a),
+                "initial publication order differs"
+            );
+        }
+        if round != 2 {
+            return Ok(());
+        }
+        if invalid {
+            anyhow::bail!("validation call was skipped");
+        }
+        let a = plan.rows.len() as u32 - 3;
+        let b = a + 1;
+        anyhow::ensure!(
+            order.iter().position(|source| *source == a)
+                < order.iter().position(|source| *source == b),
+            "other identity order was not recomputed"
+        );
+        let moved = plan.rows.len() as u32 - 1;
+        let group: Vec<_> = order
+            .iter()
+            .copied()
+            .filter(|source| plan.rows[*source as usize].event.as_deref() == Some("2007-07-01"))
+            .collect();
+        anyhow::ensure!(group.contains(&moved), "global order was not recomputed");
+        for (rank, source) in order.iter().enumerate() {
+            anyhow::ensure!(
+                plan.rows[*source as usize].enforcement_rank == Some(rank as u64),
+                "global rank was not recomputed"
+            );
+        }
+        anyhow::bail!("observed recomputed global group")
+    })
+}
+
+pub(super) fn check_fixed_point_injection(mut sources: Vec<SourceRevision>) {
+    let mut a = source("2", 800);
+    a.promulgation = "20070620".into();
+    a.enforcement = "20070701".into();
+    let mut b = source("3", 801);
+    b.promulgation = "20070610".into();
+    b.enforcement = "20070701".into();
+    sources.extend([a, b]);
+    let mut other = source("4", 900);
+    other.promulgation = "20080101".into();
+    other.enforcement = "20080101".into();
+    sources.push(other);
+    for invalid in [false, true] {
+        let temp = tempfile::tempdir().unwrap();
+        let output = temp.path().join("out.git");
+        let index = temp.path().join("index.json");
+        let read = |number: usize| Ok((sources[number].clone(), None));
+        INJECTION.with(|state| *state.borrow_mut() = Some((invalid, 0)));
+        let mut record = RunRecord::default();
+        let result = build_enforcement(
+            build(&sources, &output, &index, "ordinances"),
+            &read,
+            &mut record,
+        );
+        let rounds = INJECTION.with(|state| state.borrow_mut().take().unwrap().1);
+        assert_eq!(rounds, 2);
+        let error = result.unwrap_err().to_string();
+        if invalid {
+            assert_eq!(error, "DATE_INDEX_INVALID: invalid authoritative date");
+        } else {
+            assert_eq!(error, "observed recomputed global group");
+        }
+        assert!(record.staging.is_none());
+        assert!(!output.exists());
+        assert!(!index.exists());
+        assert!(!record.plan_store.unwrap().exists());
+    }
+}
+
 fn source(identity: &str, revision: u64) -> SourceRevision {
     SourceRevision {
         identity: identity.into(), revision: revision.to_string(), name: "test".into(),
@@ -13,13 +121,29 @@ fn source(identity: &str, revision: u64) -> SourceRevision {
     }
 }
 
-fn build<'a>(sources: &[SourceRevision], output: &'a Path, index: &'a Path, dataset: &'a str) -> EnforcementBuild<'a> {
+fn build<'a>(
+    sources: &[SourceRevision],
+    output: &'a Path,
+    index: &'a Path,
+    dataset: &'a str,
+) -> EnforcementBuild<'a> {
     EnforcementBuild {
-        dataset, output, index, readme: b"test\n", llm: None, fixed_point: dataset == "ordinances",
-        sources: sources.iter().map(|source| ListedSource {
-            identity: source.identity.clone(), revision: source.revision.clone(), sha256: sha256(&source.xml),
-        }).collect(),
-        list_error: None, unparsable: Vec::new(),
+        dataset,
+        output,
+        index,
+        readme: b"test\n",
+        llm: None,
+        fixed_point: dataset == "ordinances",
+        sources: sources
+            .iter()
+            .map(|source| ListedSource {
+                identity: source.identity.clone(),
+                revision: source.revision.clone(),
+                sha256: sha256(&source.xml),
+            })
+            .collect(),
+        list_error: None,
+        unparsable: Vec::new(),
         manifest: json!({"schema_version":1,"head_commit_sha":""}),
     }
 }
@@ -28,28 +152,62 @@ fn compare(dataset: &str, sources: Vec<SourceRevision>) {
     compare_with(dataset, sources, None);
 }
 
-pub(super) fn compare_with(dataset: &str, sources: Vec<SourceRevision>, ledger: Option<&crate::llm_ledger::LlmLedger>) {
+pub(super) fn compare_with(
+    dataset: &str,
+    sources: Vec<SourceRevision>,
+    ledger: Option<&crate::llm_ledger::LlmLedger>,
+) {
     let temp = tempfile::tempdir().unwrap();
     let old = temp.path().join("old.git");
     let new = temp.path().join("new.git");
     let old_index = temp.path().join("old.json");
     let new_index = temp.path().join("new.json");
-    let mut reference = DatePlan::from_sources_checked(dataset, true,
-        || Ok(sources.clone().into_iter().map(Ok)), false, ledger).unwrap();
+    let mut reference = DatePlan::from_sources_checked(
+        dataset,
+        true,
+        || Ok(sources.clone().into_iter().map(Ok)),
+        false,
+        ledger,
+    )
+    .unwrap();
     let (head, staged) = reference.replay(&old, b"test\n").unwrap();
-    reference.publish_enforcement(staged, &head, &old_index,
-        json!({"schema_version":1,"head_commit_sha":head})).unwrap();
+    reference
+        .publish_enforcement(
+            staged,
+            &head,
+            &old_index,
+            json!({"schema_version":1,"head_commit_sha":head}),
+        )
+        .unwrap();
     let read = |number: usize| Ok((sources[number].clone(), None));
     let mut record = RunRecord::default();
     let mut input = build(&sources, &new, &new_index, dataset);
     input.llm = ledger;
     build_enforcement(input, &read, &mut record).unwrap();
-    assert_eq!(fs::read(&old_index).unwrap(), fs::read(&new_index).unwrap(), "{dataset} manifest");
-    assert_eq!(fs::read(old.join("HEAD")).unwrap(), fs::read(new.join("HEAD")).unwrap());
-    assert_eq!(fs::read(temp.path().join("old.git.label-date-applied.json")).unwrap(),
-        fs::read(temp.path().join("new.git.label-date-applied.json")).unwrap());
-    let files = |root: &Path| fs::read_dir(root).unwrap().map(|entry| entry.unwrap().file_name()).collect::<Vec<_>>();
-    assert!(!files(temp.path()).iter().any(|name| name.to_string_lossy().contains(".plan-")));
+    assert_eq!(
+        fs::read(&old_index).unwrap(),
+        fs::read(&new_index).unwrap(),
+        "{dataset} manifest"
+    );
+    assert_eq!(
+        fs::read(old.join("HEAD")).unwrap(),
+        fs::read(new.join("HEAD")).unwrap()
+    );
+    assert_eq!(
+        fs::read(temp.path().join("old.git.label-date-applied.json")).unwrap(),
+        fs::read(temp.path().join("new.git.label-date-applied.json")).unwrap()
+    );
+    let files = |root: &Path| {
+        fs::read_dir(root)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .collect::<Vec<_>>()
+    };
+    assert!(
+        !files(temp.path())
+            .iter()
+            .any(|name| name.to_string_lossy().contains(".plan-"))
+    );
     let measured = record.value();
     assert!(measured["compiler_max_rss_kib"].as_i64().unwrap() > 0);
     assert!(measured["plan_store_max_bytes"].as_u64().unwrap() > 0);
@@ -66,7 +224,10 @@ fn partitioned_plan_matches_full_plan() {
 
 #[test]
 fn identity_order_does_not_change_plan() {
-    compare("ordinances", vec![source("2", 1), source("1", 2), source("2", 3)]);
+    compare(
+        "ordinances",
+        vec![source("2", 1), source("1", 2), source("2", 3)],
+    );
 }
 
 #[test]
@@ -109,16 +270,31 @@ fn failure_removes_own_paths() {
         let read = |number: usize| {
             anyhow::ensure!(stage != "resolve", "injected source error");
             let mut source = sources[number].clone();
-            if stage == "source-change" { source.xml.push(b' '); }
+            if stage == "source-change" {
+                source.xml.push(b' ');
+            }
             Ok((source, None))
         };
-        let hook = |at: &str| { anyhow::ensure!(at != stage, "injected {stage}"); Ok(()) };
+        let hook = |at: &str| {
+            anyhow::ensure!(at != stage, "injected {stage}");
+            Ok(())
+        };
         let mut record = RunRecord::default();
-        assert!(build_enforcement_with(build(&sources, &output, &index, "ordinances"), &read, &mut record, &hook).is_err());
+        assert!(
+            build_enforcement_with(
+                build(&sources, &output, &index, "ordinances"),
+                &read,
+                &mut record,
+                &hook
+            )
+            .is_err()
+        );
         assert!(!output.exists());
         assert!(!index.exists());
         assert!(!record.plan_store.as_ref().unwrap().exists());
-        if let Some(staging) = record.staging.as_ref() { assert!(!staging.exists()); }
+        if let Some(staging) = record.staging.as_ref() {
+            assert!(!staging.exists());
+        }
         assert!(record.value()["compiler_max_rss_kib"].as_i64().unwrap() > 0);
         assert!(record.value()["plan_store_max_bytes"].is_u64());
         assert!(prior.exists());
@@ -136,7 +312,14 @@ fn staging_collision_keeps_previous_paths() {
     let sources = vec![source("1", 1)];
     let read = |number: usize| Ok((sources[number].clone(), None));
     let mut record = RunRecord::default();
-    assert!(build_enforcement(build(&sources, &output, &index, "ordinances"), &read, &mut record).is_err());
+    assert!(
+        build_enforcement(
+            build(&sources, &output, &index, "ordinances"),
+            &read,
+            &mut record
+        )
+        .is_err()
+    );
     assert_eq!(fs::read(staging.join("previous")).unwrap(), b"keep");
     assert!(!record.plan_store.unwrap().exists());
     assert!(!output.exists());
@@ -155,11 +338,22 @@ fn first_error_matches_full_plan() {
             anyhow::ensure!(number != 2, "later read error");
             Ok((sources[number].clone(), None))
         };
-        let expected = DatePlan::from_sources_with(dataset, true,
-            (0..sources.len()).map(|number| read(number).map(|(source, _)| source)), false, None)
-            .err().unwrap();
+        let expected = DatePlan::from_sources_with(
+            dataset,
+            true,
+            (0..sources.len()).map(|number| read(number).map(|(source, _)| source)),
+            false,
+            None,
+        )
+        .err()
+        .unwrap();
         let mut record = RunRecord::default();
-        let found = build_enforcement(build(&sources, &output, &index, dataset), &read, &mut record).unwrap_err();
+        let found = build_enforcement(
+            build(&sources, &output, &index, dataset),
+            &read,
+            &mut record,
+        )
+        .unwrap_err();
         assert_eq!(format!("{found:#}"), format!("{expected:#}"));
         assert!(!output.exists());
         for read_error in [false, true] {
@@ -170,15 +364,29 @@ fn first_error_matches_full_plan() {
                     prepared.occurrence.as_mut().unwrap().status = "invalid".into();
                 }
                 if number == 1 {
-                    if read_error { anyhow::bail!("read before validation"); }
+                    if read_error {
+                        anyhow::bail!("read before validation");
+                    }
                     prepared.occurrence = Err(anyhow::anyhow!("resolve before validation"));
                 }
                 Ok((source, Some(prepared)))
             };
-            let expected = DatePlan::from_prepared(dataset, true,
-                (0..sources.len()).map(|number| read(number).map(|(source, prepared)| (source, prepared.unwrap())))).err().unwrap();
+            let expected = DatePlan::from_prepared(
+                dataset,
+                true,
+                (0..sources.len()).map(|number| {
+                    read(number).map(|(source, prepared)| (source, prepared.unwrap()))
+                }),
+            )
+            .err()
+            .unwrap();
             let mut record = RunRecord::default();
-            let found = build_enforcement(build(&sources, &output, &index, dataset), &read, &mut record).unwrap_err();
+            let found = build_enforcement(
+                build(&sources, &output, &index, dataset),
+                &read,
+                &mut record,
+            )
+            .unwrap_err();
             assert_eq!(format!("{found:#}"), format!("{expected:#}"));
         }
         let read = |number: usize| {
@@ -187,9 +395,20 @@ fn first_error_matches_full_plan() {
             prepared.occurrence.as_mut().unwrap().status = "invalid".into();
             Ok((source, Some(prepared)))
         };
-        let expected = DatePlan::from_prepared(dataset, true,
-            (0..sources.len()).map(|number| read(number).map(|(source, prepared)| (source, prepared.unwrap())))).err().unwrap();
-        let found = build_enforcement(build(&sources, &output, &index, dataset), &read, &mut RunRecord::default()).unwrap_err();
+        let expected = DatePlan::from_prepared(
+            dataset,
+            true,
+            (0..sources.len())
+                .map(|number| read(number).map(|(source, prepared)| (source, prepared.unwrap()))),
+        )
+        .err()
+        .unwrap();
+        let found = build_enforcement(
+            build(&sources, &output, &index, dataset),
+            &read,
+            &mut RunRecord::default(),
+        )
+        .unwrap_err();
         assert_eq!(format!("{found:#}"), format!("{expected:#}"));
     }
 }
@@ -205,9 +424,17 @@ fn resource_record_is_written() {
     let output = temp.path().join("out.git");
     let index = temp.path().join("index.json");
     let sources = vec![source("1", 1)];
-    let read = |_: usize| -> Result<(SourceRevision, Option<Prepared>)> { anyhow::bail!("read failure") };
+    let read =
+        |_: usize| -> Result<(SourceRevision, Option<Prepared>)> { anyhow::bail!("read failure") };
     let mut failed = RunRecord::default();
-    assert!(build_enforcement(build(&sources, &output, &index, "ordinances"), &read, &mut failed).is_err());
+    assert!(
+        build_enforcement(
+            build(&sources, &output, &index, "ordinances"),
+            &read,
+            &mut failed
+        )
+        .is_err()
+    );
     let value = failed.value();
     assert!(value["compiler_max_rss_kib"].as_i64().unwrap() > 0);
     assert!(value["children_max_rss_kib"].is_i64());
