@@ -9627,9 +9627,10 @@ fn verify_git_body_list(
         ensure!(!path.contains('\n'), "body path contains a line break");
     }
     let reference = &reference;
-    let mut child = Command::new("git")
-        .arg("--git-dir")
-        .arg(output)
+    let mut command = git_object_command(output);
+    #[cfg(test)]
+    disk_plan_tests::check_git_limits(&command);
+    let mut child = command
         .args(["cat-file", "--batch"])
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -9694,13 +9695,27 @@ fn verify_git_body_list(
     Ok(())
 }
 
+/// Limits pack mappings for each Git object reader without a global configuration change.
+fn git_object_command(repo: &Path) -> Command {
+    let mut command = Command::new("git");
+    command
+        .args([
+            "-c",
+            "core.packedGitWindowSize=16m",
+            "-c",
+            "core.packedGitLimit=128m",
+        ])
+        .arg("--git-dir")
+        .arg(repo);
+    command
+}
+
 /// Executes a local Git object query and preserves its diagnostic on failure.
 fn git(repo: &Path, args: &[&str]) -> Result<Vec<u8>> {
-    let result = Command::new("git")
-        .arg("--git-dir")
-        .arg(repo)
-        .args(args)
-        .output()?;
+    let mut command = git_object_command(repo);
+    #[cfg(test)]
+    disk_plan_tests::check_git_limits(&command);
+    let result = command.args(args).output()?;
     if !result.status.success() {
         bail!(
             "Git body validation failed: {:?}: {}",

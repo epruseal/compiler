@@ -1,5 +1,36 @@
 use super::*;
 
+pub(super) fn check_git_limits(command: &Command) {
+    let args: Vec<_> = command.get_args().map(|arg| arg.to_string_lossy()).collect();
+    assert!(args.windows(2).any(|pair| pair == ["-c", "core.packedGitWindowSize=16m"]));
+    assert!(args.windows(2).any(|pair| pair == ["-c", "core.packedGitLimit=128m"]));
+}
+
+#[test]
+fn git_queries_use_bounded_pack_mappings() {
+    let temp = tempfile::tempdir().unwrap();
+    let output = temp.path().join("out.git");
+    let index = temp.path().join("index.json");
+    let sources = vec![source("1", 1)];
+    let read = |number: usize| Ok((sources[number].clone(), None));
+    build_enforcement(build(&sources, &output, &index, "ordinances"), &read, &mut RunRecord::default()).unwrap();
+    let manifest: Value = serde_json::from_slice(&fs::read(index).unwrap()).unwrap();
+    let head = manifest["head_commit_sha"].as_str().unwrap();
+    let plain = Command::new("git").arg("--git-dir").arg(&output).args(["rev-list", head]).output().unwrap();
+    assert!(plain.status.success());
+    assert_eq!(git(&output, &["rev-list", head]).unwrap(), plain.stdout);
+    let references: Vec<_> = manifest["date_index"]["revisions"].as_array().unwrap().iter()
+        .filter(|revision| revision["body"]["kind"] == "git").map(|revision| revision["body"].clone()).collect();
+    assert!(!references.is_empty());
+    verify_git_body_list(&output, head, references.len(), |number| Ok(references[number].clone())).unwrap();
+    for body in references {
+        let spec = format!("{}:{}", body["commit_sha"].as_str().unwrap(), body["path"].as_str().unwrap());
+        let plain = Command::new("git").arg("--git-dir").arg(&output).args(["cat-file", "blob", &spec]).output().unwrap();
+        assert!(plain.status.success());
+        assert_eq!(sha256(&plain.stdout), body["sha256"].as_str().unwrap());
+    }
+}
+
 thread_local! {
     static INJECTION: std::cell::RefCell<Option<(bool, usize)>> = const { std::cell::RefCell::new(None) };
 }

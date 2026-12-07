@@ -77,6 +77,9 @@ cargo build --workspace --release
 실행은 stderr에 `run record: {JSON}`을 씁니다.
 `compiler_max_rss_kib`는 컴파일러의 생애 최대 RSS이고, `children_max_rss_kib`는 회수한 자식들의 최대 RSS입니다.
 두 값의 단위는 KiB입니다.
+본문 참조를 검증하는 Git `rev-list`와 `cat-file`은 실행 인자로 `core.packedGitWindowSize=16m`와 `core.packedGitLimit=128m`를 받습니다.
+이 제한은 Git의 pack mmap에만 적용하며 전역 Git 설정이나 Rust writer의 pack 색인은 바꾸지 않습니다.
+도달 커밋과 blob 식별자, SHA-256 검증은 그대로 수행합니다.
 `plan_store_max_bytes`는 계획 저장소에 쓴 데이터와 임시 manifest의 최대 합계이며 단위는 바이트입니다.
 `plan_store`와 `staging`은 실행이 생성하거나 생성하려 한 경로입니다.
 해당 단계에 도달하지 않으면 경로는 null입니다.
