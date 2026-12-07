@@ -9,7 +9,9 @@ use std::sync::OnceLock;
 
 use anyhow::{Context, Result, ensure};
 use clap::Parser;
-use git_writer::date_index::{DatePlan, SourceRevision};
+use git_writer::date_index::{
+    DatePlan, EnforcementBuild, ListedSource, RunRecord, SourceRevision, build_enforcement, sha256,
+};
 use git_writer::llm_ledger::LlmLedger;
 use git_writer::{
     BareRepoWriter, GitTimestampKst, PreparedBlob, RepoPathBuf, escape_accidental_markdown_links,
@@ -210,11 +212,13 @@ fn run(cli: Cli) -> Result<()> {
         if cli.tree {
             anyhow::bail!("enforcement requires bare repository output");
         }
-        let destination = if cli.validate {
-            manifest.to_path_buf()
-        } else {
-            DatePlan::check_destination(&cli.output, Some(manifest), true)?
-        };
+        if !cli.validate {
+            let mut record = RunRecord::default();
+            let result = compile_enforcement(&cli, manifest, &mut record);
+            record.emit();
+            return result;
+        }
+        let destination = manifest.to_path_buf();
         let skipped = SkippedSources::default();
         let ledger = cli
             .llm_ledger
@@ -229,27 +233,17 @@ fn run(cli: Cli) -> Result<()> {
             ledger.as_ref(),
         )?;
         record_skipped(&mut dates, &skipped);
-        if cli.validate {
-            // The plan above has checked every date. The manifest has no date index.
-            let report = serde_json::json!({"schema_version":1, "head_commit_sha":""});
-            println!("{}", serde_json::to_string_pretty(&report)?);
-            anyhow::ensure!(
-                !destination.exists(),
-                "date index already exists: {}",
-                destination.display()
-            );
-            fs::write(&destination, serde_json::to_string_pretty(&report)?).with_context(|| {
-                format!("failed to write manifest to {}", destination.display())
-            })?;
-            return Ok(());
-        }
-        let (head, staged) = dates.replay(&cli.output, REPOSITORY_README)?;
-        return dates.publish_enforcement(
-            staged,
-            &head,
-            &destination,
-            serde_json::json!({"schema_version":1,"head_commit_sha":head}),
+        // The plan above has checked every date. The manifest has no date index.
+        let report = serde_json::json!({"schema_version":1, "head_commit_sha":""});
+        println!("{}", serde_json::to_string_pretty(&report)?);
+        anyhow::ensure!(
+            !destination.exists(),
+            "date index already exists: {}",
+            destination.display()
         );
+        fs::write(&destination, serde_json::to_string_pretty(&report)?)
+            .with_context(|| format!("failed to write manifest to {}", destination.display()))?;
+        return Ok(());
     }
     if cli.validate {
         validate_cache(&cli.cache_dir, cli.limit, cli.manifest.as_deref())
@@ -416,6 +410,137 @@ fn compile_bare_repo_with_manifest(
     Ok(())
 }
 
+/// Builds the enforcement repository, its date index and its diagnostic file (compiler#44): the
+/// source list here, the plan in a plan store next to the output.
+fn compile_enforcement(cli: &Cli, manifest: &Path, record: &mut RunRecord) -> Result<()> {
+    let destination = DatePlan::check_destination(&cli.output, Some(manifest), true)?;
+    let ledger = cli
+        .llm_ledger
+        .as_deref()
+        .map(|ops| LlmLedger::read(ops, "admrules"))
+        .transpose()?;
+    let list = list_sources(&cli.cache_dir, cli.limit)?;
+    let cache = cli.cache_dir.as_path();
+    let read = |number: usize| -> Result<(SourceRevision, Option<_>)> {
+        let (path, canonical_path) = &list.rules[number];
+        let (xml, rule) = load_admrule(path, file_stem(path))?;
+        Ok((
+            date_source(cache, path, xml, &rule, canonical_path.clone())?,
+            None,
+        ))
+    };
+    build_enforcement(
+        EnforcementBuild {
+            dataset: "admrules",
+            output: &cli.output,
+            index: &destination,
+            readme: REPOSITORY_README,
+            llm: ledger.as_ref(),
+            fixed_point: false,
+            sources: list.sources,
+            list_error: list.error,
+            unparsable: list.skipped,
+            manifest: serde_json::json!({"schema_version":1,"head_commit_sha":""}),
+        },
+        &read,
+        record,
+    )
+}
+
+/// The enforcement build of the full plan in memory, the reference of `compile_enforcement`.
+#[cfg(test)]
+fn compile_enforcement_reference(cli: &Cli, manifest: &Path) -> Result<()> {
+    let destination = DatePlan::check_destination(&cli.output, Some(manifest), true)?;
+    let skipped = SkippedSources::default();
+    let ledger = cli
+        .llm_ledger
+        .as_deref()
+        .map(|ops| LlmLedger::read(ops, "admrules"))
+        .transpose()?;
+    let mut dates = DatePlan::from_sources_with(
+        "admrules",
+        true,
+        date_sources(&cli.cache_dir, cli.limit, skipped.clone())?,
+        false,
+        ledger.as_ref(),
+    )?;
+    record_skipped(&mut dates, &skipped);
+    let (head, staged) = dates.replay(&cli.output, REPOSITORY_README)?;
+    dates.publish_enforcement(
+        staged,
+        &head,
+        &destination,
+        serde_json::json!({"schema_version":1,"head_commit_sha":head}),
+    )
+}
+
+/// The source list of an enforcement build (P0 of compiler#44): the sources of `date_sources` in
+/// their order, each with its file and its path, without bytes or bodies.
+struct SourceList {
+    sources: Vec<ListedSource>,
+    rules: Vec<(PathBuf, String)>,
+    /// The error of the source after the listed ones, which `date_sources` returns there.
+    error: Option<anyhow::Error>,
+    skipped: Vec<(String, String)>,
+}
+
+/// Lists the sources of `date_sources` with the same paths and skipped copies.
+fn list_sources(cache: &Path, limit: Option<usize>) -> Result<SourceList> {
+    let mut registry = PathRegistry::new();
+    let mut paths = BTreeMap::new();
+    let mut list = SourceList {
+        sources: Vec::new(),
+        rules: Vec::new(),
+        error: None,
+        skipped: Vec::new(),
+    };
+    for (path, shadowed) in source_files(cache, limit)? {
+        let (xml, rule) = match load_admrule(&path, file_stem(&path)) {
+            Ok(found) => found,
+            Err(error) if shadowed => {
+                list.skipped
+                    .push((cache_relative(cache, &path), error.root_cause().to_string()));
+                continue;
+            }
+            Err(error) => {
+                list.error = Some(error);
+                break;
+            }
+        };
+        let key = (rule.identity().to_owned(), rule.serial.clone());
+        let canonical_path = paths
+            .entry(key)
+            .or_insert_with(|| {
+                admrule_path(&rule, &mut registry)
+                    .to_string_lossy()
+                    .replace('\\', "/")
+            })
+            .clone();
+        list.sources.push(ListedSource {
+            identity: rule.identity().to_owned(),
+            revision: rule.serial.clone(),
+            sha256: sha256(&xml),
+        });
+        list.rules.push((path, canonical_path));
+    }
+    Ok(list)
+}
+
+/// The file name without its extension, the fallback serial of a rule.
+fn file_stem(path: &Path) -> &str {
+    path.file_stem()
+        .and_then(|stem| stem.to_str())
+        .unwrap_or("")
+}
+
+/// The path of a cache file under the cache, as the index names it.
+fn cache_relative(cache: &Path, path: &Path) -> String {
+    path.strip_prefix(cache).map_or_else(
+        |_| path.display().to_string(),
+        |rel| rel.to_string_lossy().into_owned(),
+    )
+}
+
 /// Source copies left out of the date index because they could not be parsed: the path under
 /// the cache and the error text.
 type SkippedSources = Rc<RefCell<Vec<(String, String)>>>;
@@ -437,6 +562,37 @@ fn date_sources(
     limit: Option<usize>,
     skipped: SkippedSources,
 ) -> Result<impl Iterator<Item = Result<SourceRevision>> + use<'_>> {
+    let files = source_files(cache, limit)?;
+    let mut registry = PathRegistry::new();
+    let mut paths = BTreeMap::new();
+    Ok(files.into_iter().filter_map(move |(path, shadowed)| {
+        let loaded = load_admrule(&path, file_stem(&path));
+        let (xml, rule) = match loaded {
+            Ok(found) => found,
+            Err(error) if shadowed => {
+                skipped
+                    .borrow_mut()
+                    .push((cache_relative(cache, &path), error.root_cause().to_string()));
+                return None;
+            }
+            Err(error) => return Some(Err(error)),
+        };
+        let key = (rule.identity().to_owned(), rule.serial.clone());
+        let canonical_path = paths
+            .entry(key)
+            .or_insert_with(|| {
+                admrule_path(&rule, &mut registry)
+                    .to_string_lossy()
+                    .replace('\\', "/")
+            })
+            .clone();
+        Some(date_source(cache, &path, xml, &rule, canonical_path))
+    }))
+}
+
+/// The input files of the date plan: the selected files, then the archived copies whose name no
+/// selected file has (`(path, true)`).
+fn source_files(cache: &Path, limit: Option<usize>) -> Result<Vec<(PathBuf, bool)>> {
     let mut selected = read_xml_files(cache)?;
     if let Some(limit) = limit {
         selected.truncate(limit);
@@ -456,60 +612,36 @@ fn date_sources(
             }
         }
     }
-    let mut registry = PathRegistry::new();
-    let mut paths = BTreeMap::new();
-    Ok(files.into_iter().filter_map(move |(path, shadowed)| {
-        let loaded = load_admrule(
-            &path,
-            path.file_stem()
-                .and_then(|stem| stem.to_str())
-                .unwrap_or(""),
-        );
-        let (xml, rule) = match loaded {
-            Ok(found) => found,
-            Err(error) if shadowed => {
-                let file = path.strip_prefix(cache).map_or_else(
-                    |_| path.display().to_string(),
-                    |rel| rel.to_string_lossy().into_owned(),
-                );
-                skipped
-                    .borrow_mut()
-                    .push((file, error.root_cause().to_string()));
-                return None;
-            }
-            Err(error) => return Some(Err(error)),
-        };
-        Some((|| -> Result<SourceRevision> {
-            let key = (rule.identity().to_owned(), rule.serial.clone());
-            let canonical_path = paths
-                .entry(key)
-                .or_insert_with(|| {
-                    admrule_path(&rule, &mut registry)
-                        .to_string_lossy()
-                        .replace('\\', "/")
-                })
-                .clone();
-            Ok(SourceRevision {
-                identity: rule.identity().to_owned(),
-                revision: rule.serial.clone(),
-                name: rule.name.clone(),
-                category: rule.rule_type.clone(),
-                canonical_path,
-                source_path: path.strip_prefix(cache)?.to_string_lossy().into_owned(),
-                xml,
-                promulgation: rule.issue_date_raw.clone(),
-                enforcement: rule.effective_date_raw.clone(),
-                amendment: rule.amendment.clone(),
-                repeal: rule.is_repeal(),
-                markdown: render_markdown(&rule).into_bytes(),
-                secondary_name: String::new(),
-                secondary_number: 0,
-                serial: rule.serial.parse().unwrap_or(u64::MAX),
-                copy_priority: 0,
-                copy_conflict: None,
-            })
-        })())
-    }))
+    Ok(files)
+}
+
+/// The date source of one parsed rule.
+fn date_source(
+    cache: &Path,
+    path: &Path,
+    xml: Vec<u8>,
+    rule: &Admrule,
+    canonical_path: String,
+) -> Result<SourceRevision> {
+    Ok(SourceRevision {
+        identity: rule.identity().to_owned(),
+        revision: rule.serial.clone(),
+        name: rule.name.clone(),
+        category: rule.rule_type.clone(),
+        canonical_path,
+        source_path: path.strip_prefix(cache)?.to_string_lossy().into_owned(),
+        xml,
+        promulgation: rule.issue_date_raw.clone(),
+        enforcement: rule.effective_date_raw.clone(),
+        amendment: rule.amendment.clone(),
+        repeal: rule.is_repeal(),
+        markdown: render_markdown(rule).into_bytes(),
+        secondary_name: String::new(),
+        secondary_number: 0,
+        serial: rule.serial.parse().unwrap_or(u64::MAX),
+        copy_priority: 0,
+        copy_conflict: None,
+    })
 }
 
 /// Scans input cache and emits a JSON validation report without writing output.
@@ -2032,6 +2164,54 @@ mod tests {
     use std::process::Command;
 
     use super::*;
+
+    #[test]
+    fn partitioned_plan_matches_full_plan() {
+        let temp = tempfile::tempdir().unwrap();
+        let cache = temp.path().join("cache");
+        fs::create_dir(&cache).unwrap();
+        fs::write(cache.join("123.xml"), "<AdmRulService><행정규칙일련번호>123</행정규칙일련번호><행정규칙ID>ABC</행정규칙ID><행정규칙명>테스트 고시</행정규칙명><행정규칙종류>고시</행정규칙종류><소관부처명>행정안전부</소관부처명><발령일자>20240504</발령일자><시행일자>20240505</시행일자><조문내용>제1조 목적</조문내용></AdmRulService>").unwrap();
+        for with_ledger in [false, true] {
+            let root = temp
+                .path()
+                .join(if with_ledger { "ledger" } else { "plain" });
+            fs::create_dir(&root).unwrap();
+            let ops = root.join("ops");
+            fs::create_dir_all(ops.join("ledger")).unwrap();
+            fs::write(ops.join("ledger/admrules.json"), serde_json::to_vec(&serde_json::json!({
+            "schema_version":1,"dataset":"admrules",
+            "policy":{"model":"m","effort":"default","prompt_version":"p","runner_version":"r2"},
+            "protected_list_sha256":null,"entries":[]
+        })).unwrap()).unwrap();
+            let old = root.join("old.json");
+            let new = root.join("new.json");
+            for (name, manifest) in [("old", &old), ("new", &new)] {
+                let mut cli = Cli::parse_from([
+                    "compiler",
+                    cache.to_str().unwrap(),
+                    "--output",
+                    root.join(name).to_str().unwrap(),
+                    "--manifest",
+                    manifest.to_str().unwrap(),
+                    "--commit-date-basis",
+                    "enforcement",
+                ]);
+                if with_ledger {
+                    cli.llm_ledger = Some(ops.clone());
+                }
+                if name == "old" {
+                    compile_enforcement_reference(&cli, manifest).unwrap();
+                } else {
+                    run(cli).unwrap();
+                }
+            }
+            assert_eq!(fs::read(old).unwrap(), fs::read(new).unwrap());
+            assert_eq!(
+                fs::read(root.join("old.label-date-applied.json")).unwrap(),
+                fs::read(root.join("new.label-date-applied.json")).unwrap()
+            );
+        }
+    }
 
     #[test]
     fn parses_and_renders_admrule() {
