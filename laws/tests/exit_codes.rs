@@ -73,6 +73,37 @@ fn on_anomaly_fail_exits_with_code_2() {
 }
 
 #[test]
+fn enforcement_expect_laws_exits_before_bodies() {
+    let temp = TempDir::new().unwrap();
+    let cache = temp.path().join("cache");
+    fs::create_dir_all(cache.join("detail")).unwrap();
+    let broken = SAMPLE_XML_ROOT.replace("<조문>", "<조문><broken>");
+    write_sample_xml(&cache.join("detail"), "1", &broken);
+    let output = temp.path().join("output.git");
+    let index = temp.path().join("index.json");
+    let result = Command::new(env!("CARGO_BIN_EXE_legalize-kr-compiler"))
+        .arg(&cache)
+        .arg("-o")
+        .arg(&output)
+        .arg("--manifest")
+        .arg(&index)
+        .args(["--commit-date-basis", "enforcement", "--expect-laws", "999"])
+        .output()
+        .unwrap();
+    assert_eq!(result.status.code(), Some(3));
+    assert!(String::from_utf8_lossy(&result.stderr).contains("expected 999 entries"));
+    assert!(!output.exists());
+    assert!(!index.exists());
+    assert!(!fs::read_dir(temp.path()).unwrap().any(|entry| {
+        entry
+            .unwrap()
+            .file_name()
+            .to_string_lossy()
+            .contains(".plan-")
+    }));
+}
+
+#[test]
 fn expect_laws_mismatch_exits_with_code_3() {
     let temp = TempDir::new().unwrap();
     let cache_dir = temp.path().join(".cache");
