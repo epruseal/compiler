@@ -1,9 +1,18 @@
 use super::*;
 
 pub(super) fn check_git_limits(command: &Command) {
-    let args: Vec<_> = command.get_args().map(|arg| arg.to_string_lossy()).collect();
-    assert!(args.windows(2).any(|pair| pair == ["-c", "core.packedGitWindowSize=16m"]));
-    assert!(args.windows(2).any(|pair| pair == ["-c", "core.packedGitLimit=128m"]));
+    let args: Vec<_> = command
+        .get_args()
+        .map(|arg| arg.to_string_lossy())
+        .collect();
+    assert!(
+        args.windows(2)
+            .any(|pair| pair == ["-c", "core.packedGitWindowSize=16m"])
+    );
+    assert!(
+        args.windows(2)
+            .any(|pair| pair == ["-c", "core.packedGitLimit=128m"])
+    );
 }
 
 #[test]
@@ -13,19 +22,46 @@ fn git_queries_use_bounded_pack_mappings() {
     let index = temp.path().join("index.json");
     let sources = vec![source("1", 1)];
     let read = |number: usize| Ok((sources[number].clone(), None));
-    build_enforcement(build(&sources, &output, &index, "ordinances"), &read, &mut RunRecord::default()).unwrap();
+    build_enforcement(
+        build(&sources, &output, &index, "ordinances"),
+        &read,
+        &mut RunRecord::default(),
+    )
+    .unwrap();
     let manifest: Value = serde_json::from_slice(&fs::read(index).unwrap()).unwrap();
     let head = manifest["head_commit_sha"].as_str().unwrap();
-    let plain = Command::new("git").arg("--git-dir").arg(&output).args(["rev-list", head]).output().unwrap();
+    let plain = Command::new("git")
+        .arg("--git-dir")
+        .arg(&output)
+        .args(["rev-list", head])
+        .output()
+        .unwrap();
     assert!(plain.status.success());
     assert_eq!(git(&output, &["rev-list", head]).unwrap(), plain.stdout);
-    let references: Vec<_> = manifest["date_index"]["revisions"].as_array().unwrap().iter()
-        .filter(|revision| revision["body"]["kind"] == "git").map(|revision| revision["body"].clone()).collect();
+    let references: Vec<_> = manifest["date_index"]["revisions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|revision| revision["body"]["kind"] == "git")
+        .map(|revision| revision["body"].clone())
+        .collect();
     assert!(!references.is_empty());
-    verify_git_body_list(&output, head, references.len(), |number| Ok(references[number].clone())).unwrap();
+    verify_git_body_list(&output, head, references.len(), |number| {
+        Ok(references[number].clone())
+    })
+    .unwrap();
     for body in references {
-        let spec = format!("{}:{}", body["commit_sha"].as_str().unwrap(), body["path"].as_str().unwrap());
-        let plain = Command::new("git").arg("--git-dir").arg(&output).args(["cat-file", "blob", &spec]).output().unwrap();
+        let spec = format!(
+            "{}:{}",
+            body["commit_sha"].as_str().unwrap(),
+            body["path"].as_str().unwrap()
+        );
+        let plain = Command::new("git")
+            .arg("--git-dir")
+            .arg(&output)
+            .args(["cat-file", "blob", &spec])
+            .output()
+            .unwrap();
         assert!(plain.status.success());
         assert_eq!(sha256(&plain.stdout), body["sha256"].as_str().unwrap());
     }
@@ -46,23 +82,39 @@ pub(super) fn before_rank(plan: &mut DiskPlan<'_>) {
             return;
         }
         if *invalid {
-            plan.rows[0].flags &= !VALID_DATES;
+            let mut row = plan.row(0).unwrap();
+            row.flags &= !VALID_DATES;
+            plan.db
+                .put(0, 0, row.identity, &serde_json::to_vec(&row).unwrap())
+                .unwrap();
         } else {
-            let row = plan.rows.last_mut().unwrap();
+            let number = plan.source_count - 1;
+            let mut row = plan.row(number).unwrap();
             row.promulgation = None;
             row.event = Some("2007-07-01".into());
+            plan.db
+                .put(
+                    0,
+                    number as u32,
+                    row.identity,
+                    &serde_json::to_vec(&row).unwrap(),
+                )
+                .unwrap();
         }
     });
 }
 
-pub(super) fn after_rank(plan: &DiskPlan<'_>, order: &[u32]) -> Result<()> {
+pub(super) fn after_rank_db(plan: &DiskPlan<'_>) -> Result<()> {
+    let order: Vec<_> = (0..plan.source_count)
+        .filter_map(|rank| plan.db.ranked_source(rank).unwrap())
+        .collect();
     INJECTION.with(|state| {
         let state = state.borrow();
         let Some((invalid, round)) = *state else {
             return Ok(());
         };
         if round == 1 && !invalid {
-            let a = plan.rows.len() as u32 - 3;
+            let a = plan.source_count as u32 - 3;
             let b = a + 1;
             anyhow::ensure!(
                 order.iter().position(|source| *source == b)
@@ -76,23 +128,25 @@ pub(super) fn after_rank(plan: &DiskPlan<'_>, order: &[u32]) -> Result<()> {
         if invalid {
             anyhow::bail!("validation call was skipped");
         }
-        let a = plan.rows.len() as u32 - 3;
+        let a = plan.source_count as u32 - 3;
         let b = a + 1;
         anyhow::ensure!(
             order.iter().position(|source| *source == a)
                 < order.iter().position(|source| *source == b),
             "other identity order was not recomputed"
         );
-        let moved = plan.rows.len() as u32 - 1;
+        let moved = plan.source_count as u32 - 1;
         let group: Vec<_> = order
             .iter()
             .copied()
-            .filter(|source| plan.rows[*source as usize].event.as_deref() == Some("2007-07-01"))
+            .filter(|source| {
+                plan.row(*source as usize).unwrap().event.as_deref() == Some("2007-07-01")
+            })
             .collect();
         anyhow::ensure!(group.contains(&moved), "global order was not recomputed");
         for (rank, source) in order.iter().enumerate() {
             anyhow::ensure!(
-                plan.rows[*source as usize].enforcement_rank == Some(rank as u64),
+                plan.row(*source as usize).unwrap().enforcement_rank == Some(rank as u64),
                 "global rank was not recomputed"
             );
         }
@@ -507,12 +561,26 @@ impl ProbeSender for std::sync::mpsc::Sender<Result<Planned>> {
     }
 }
 
-pub(super) fn bounded_results(sender: &impl ProbeSender, receiver: &std::sync::mpsc::Receiver<Result<Planned>>, capacity: usize) {
+pub(super) fn bounded_results(
+    sender: &impl ProbeSender,
+    receiver: &std::sync::mpsc::Receiver<Result<Planned>>,
+    capacity: usize,
+) {
     assert!(capacity <= 2);
-    for _ in 0..capacity { assert!(sender.probe_send()); }
-    assert!(!sender.probe_send(), "expected Full at the result channel bound");
-    for _ in 0..capacity { assert!(matches!(receiver.try_recv(), Ok(Ok(Planned::Skipped)))); }
-    assert!(matches!(receiver.try_recv(), Err(std::sync::mpsc::TryRecvError::Empty)));
+    for _ in 0..capacity {
+        assert!(sender.probe_send());
+    }
+    assert!(
+        !sender.probe_send(),
+        "expected Full at the result channel bound"
+    );
+    for _ in 0..capacity {
+        assert!(matches!(receiver.try_recv(), Ok(Ok(Planned::Skipped))));
+    }
+    assert!(matches!(
+        receiver.try_recv(),
+        Err(std::sync::mpsc::TryRecvError::Empty)
+    ));
 }
 
 pub(super) fn result_applied() {
@@ -520,14 +588,19 @@ pub(super) fn result_applied() {
 }
 
 pub(super) fn check_owned_fixed_point(sources: Vec<SourceRevision>) {
-    use std::sync::{Arc, atomic::{AtomicBool, AtomicUsize, Ordering}};
+    use std::sync::{
+        Arc,
+        atomic::{AtomicBool, AtomicUsize, Ordering},
+    };
     struct Input {
         sources: Vec<SourceRevision>,
         dropped: Arc<AtomicBool>,
         reads: Arc<AtomicUsize>,
     }
     impl Drop for Input {
-        fn drop(&mut self) { self.dropped.store(true, Ordering::SeqCst); }
+        fn drop(&mut self) {
+            self.dropped.store(true, Ordering::SeqCst);
+        }
     }
     impl Input {
         fn read(&self, number: usize) -> Result<(SourceRevision, Option<Prepared>)> {
@@ -543,10 +616,18 @@ pub(super) fn check_owned_fixed_point(sources: Vec<SourceRevision>) {
     let reads = Arc::new(AtomicUsize::new(0));
     let build = build(&sources, &output, &index, "ordinances");
     let count = sources.len();
-    let input = Input { sources, dropped: dropped.clone(), reads: reads.clone() };
+    let input = Input {
+        sources,
+        dropped: dropped.clone(),
+        reads: reads.clone(),
+    };
     INPUT_DROP.with(|state| *state.borrow_mut() = Some(dropped.clone()));
     APPLIED.with(|value| value.set(0));
-    let result = build_enforcement(build, move |number| input.read(number), &mut RunRecord::default());
+    let result = build_enforcement(
+        build,
+        move |number| input.read(number),
+        &mut RunRecord::default(),
+    );
     INPUT_DROP.with(|state| state.borrow_mut().take());
     result.unwrap();
     assert!(dropped.load(Ordering::SeqCst));
@@ -556,26 +637,128 @@ pub(super) fn check_owned_fixed_point(sources: Vec<SourceRevision>) {
 
 pub(super) fn result_pending(pending: &std::sync::atomic::AtomicUsize, workers: usize) {
     let count = pending.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
-    assert!(count <= workers * 2 + 1, "completed plans accumulated without application");
+    assert!(
+        count <= workers * 2 + 1,
+        "completed plans accumulated without application"
+    );
 }
 
 #[test]
 fn planning_inputs_end_before_replay() {
-    let sources: Vec<_> = (1..=20).map(|number| source(&number.to_string(), number)).collect();
+    let sources: Vec<_> = (1..=20)
+        .map(|number| source(&number.to_string(), number))
+        .collect();
     compare("ordinances", sources.clone());
     let temp = tempfile::tempdir().unwrap();
     let output = temp.path().join("out.git");
     let index = temp.path().join("index.json");
     let entered = std::sync::Barrier::new(2);
     let read = |number: usize| {
-        if number < 2 { entered.wait(); }
+        if number < 2 {
+            entered.wait();
+        }
         anyhow::ensure!(number != 0, "low source error");
         Ok((sources[number].clone(), None))
     };
-    let hook = |stage: &str| { anyhow::ensure!(stage != "store-write", "fatal store error"); Ok(()) };
+    let hook = |stage: &str| {
+        anyhow::ensure!(stage != "store-write", "fatal store error");
+        Ok(())
+    };
     let mut record = RunRecord::default();
-    let error = build_enforcement_with(build(&sources, &output, &index, "ordinances"), read, &mut record, &hook).unwrap_err();
+    let error = build_enforcement_with(
+        build(&sources, &output, &index, "ordinances"),
+        read,
+        &mut record,
+        &hook,
+    )
+    .unwrap_err();
     assert_eq!(error.to_string(), "fatal store error");
     assert!(!output.exists());
     assert!(!record.plan_store.unwrap().exists());
+}
+
+thread_local! {
+    static SQL_PHASE: std::cell::RefCell<Option<std::sync::Arc<SqlPhase>>> = const { std::cell::RefCell::new(None) };
+}
+struct SqlPhase {
+    committed: std::sync::atomic::AtomicBool,
+    released: std::sync::atomic::AtomicBool,
+    phases: std::sync::atomic::AtomicUsize,
+}
+pub(super) fn database_committed() {
+    SQL_PHASE.with(|state| {
+        if let Some(state) = state.borrow().as_ref() {
+            state
+                .committed
+                .store(true, std::sync::atomic::Ordering::SeqCst);
+            assert_eq!(state.phases.load(std::sync::atomic::Ordering::SeqCst), 0);
+            state
+                .released
+                .store(true, std::sync::atomic::Ordering::SeqCst);
+        }
+    });
+}
+pub(super) fn phase_entered() {
+    SQL_PHASE.with(|state| {
+        if let Some(state) = state.borrow().as_ref() {
+            state
+                .phases
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            panic!("incomplete database round entered a later phase");
+        }
+    });
+}
+#[test]
+fn sqlite_partial_commit_waits_for_workers_and_preserves_outputs() {
+    use std::sync::{
+        Arc,
+        atomic::{AtomicBool, AtomicUsize, Ordering},
+    };
+    let temp = tempfile::tempdir().unwrap();
+    let output = temp.path().join("out.git");
+    let index = temp.path().join("index.json");
+    let old = temp.path().join("previous.git");
+    fs::create_dir(&old).unwrap();
+    fs::write(old.join("keep"), b"unchanged").unwrap();
+    let sources = vec![source("1", 1), source("2", 2)];
+    let state = Arc::new(SqlPhase {
+        committed: AtomicBool::new(false),
+        released: AtomicBool::new(false),
+        phases: AtomicUsize::new(0),
+    });
+    SQL_PHASE.with(|slot| *slot.borrow_mut() = Some(state.clone()));
+    let read_state = state.clone();
+    let read = |number: usize| {
+        if number == 1 {
+            while !read_state.released.load(Ordering::SeqCst) {
+                std::thread::yield_now();
+            }
+            anyhow::bail!("late source failure");
+        }
+        let mut value = sources[number].clone();
+        value.markdown = vec![b'x'; (8 << 20) + 1];
+        Ok((value, None))
+    };
+    let hook = |stage: &str| {
+        anyhow::ensure!(stage != "db-after-commit", "injected DB failure");
+        Ok(())
+    };
+    let mut record = RunRecord::default();
+    let result = build_enforcement_with(
+        build(&sources, &output, &index, "ordinances"),
+        read,
+        &mut record,
+        &hook,
+    );
+    SQL_PHASE.with(|slot| slot.borrow_mut().take());
+    assert!(result.is_err());
+    assert!(state.committed.load(Ordering::SeqCst));
+    assert_eq!(state.phases.load(Ordering::SeqCst), 0);
+    assert!(!output.exists());
+    assert!(!index.exists());
+    assert!(!record.plan_store.unwrap().exists());
+    assert_eq!(fs::read(old.join("keep")).unwrap(), b"unchanged");
+}
+pub(super) fn partial_commit_requested() -> bool {
+    SQL_PHASE.with(|state| state.borrow().is_some())
 }
