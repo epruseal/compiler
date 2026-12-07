@@ -486,8 +486,33 @@ pub(super) fn inputs_released(plan: &DiskPlan<'_>) {
     });
 }
 
-pub(super) fn bounded_results(capacity: usize) {
+pub(super) trait ProbeSender {
+    fn probe_send(&self) -> bool;
+}
+
+impl ProbeSender for std::sync::mpsc::SyncSender<Result<Planned>> {
+    fn probe_send(&self) -> bool {
+        match self.try_send(Ok(Planned::Skipped)) {
+            Ok(()) => true,
+            Err(std::sync::mpsc::TrySendError::Full(_)) => false,
+            Err(error) => panic!("probe channel disconnected: {error}"),
+        }
+    }
+}
+
+impl ProbeSender for std::sync::mpsc::Sender<Result<Planned>> {
+    fn probe_send(&self) -> bool {
+        self.send(Ok(Planned::Skipped)).unwrap();
+        true
+    }
+}
+
+pub(super) fn bounded_results(sender: &impl ProbeSender, receiver: &std::sync::mpsc::Receiver<Result<Planned>>, capacity: usize) {
     assert!(capacity <= 2);
+    for _ in 0..capacity { assert!(sender.probe_send()); }
+    assert!(!sender.probe_send(), "expected Full at the result channel bound");
+    for _ in 0..capacity { assert!(matches!(receiver.try_recv(), Ok(Ok(Planned::Skipped)))); }
+    assert!(matches!(receiver.try_recv(), Err(std::sync::mpsc::TryRecvError::Empty)));
 }
 
 pub(super) fn result_applied() {

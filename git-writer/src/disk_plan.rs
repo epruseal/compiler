@@ -606,7 +606,7 @@ impl<'a> DiskPlan<'a> {
         std::thread::scope(|scope| {
             let (sender, receiver) = std::sync::mpsc::sync_channel(workers);
             #[cfg(test)]
-            disk_plan_tests::bounded_results(workers);
+            disk_plan_tests::bounded_results(&sender, &receiver, workers);
             for _ in 0..workers {
                 let sender = sender.clone();
                 let (worker, next) = (&worker, &next);
