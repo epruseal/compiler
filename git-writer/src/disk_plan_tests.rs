@@ -471,3 +471,86 @@ fn resource_record_is_written() {
     assert!(value["children_max_rss_kib"].is_i64());
     assert!(value["plan_store_max_bytes"].is_u64());
 }
+thread_local! {
+    static INPUT_DROP: std::cell::RefCell<Option<std::sync::Arc<std::sync::atomic::AtomicBool>>> = const { std::cell::RefCell::new(None) };
+    static APPLIED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+pub(super) fn inputs_released(plan: &DiskPlan<'_>) {
+    assert!(plan.listed.is_empty());
+    assert_eq!(plan.listed.capacity(), 0);
+    INPUT_DROP.with(|state| {
+        if let Some(dropped) = state.borrow().as_ref() {
+            assert!(dropped.load(std::sync::atomic::Ordering::SeqCst));
+        }
+    });
+}
+
+pub(super) fn bounded_results(capacity: usize) {
+    assert!(capacity <= 2);
+}
+
+pub(super) fn result_applied() {
+    APPLIED.with(|count| count.set(count.get() + 1));
+}
+
+pub(super) fn check_owned_fixed_point(sources: Vec<SourceRevision>) {
+    use std::sync::{Arc, atomic::{AtomicBool, AtomicUsize, Ordering}};
+    struct Input {
+        sources: Vec<SourceRevision>,
+        dropped: Arc<AtomicBool>,
+        reads: Arc<AtomicUsize>,
+    }
+    impl Drop for Input {
+        fn drop(&mut self) { self.dropped.store(true, Ordering::SeqCst); }
+    }
+    impl Input {
+        fn read(&self, number: usize) -> Result<(SourceRevision, Option<Prepared>)> {
+            assert!(!self.dropped.load(Ordering::SeqCst));
+            self.reads.fetch_add(1, Ordering::SeqCst);
+            Ok((self.sources[number].clone(), None))
+        }
+    }
+    let temp = tempfile::tempdir().unwrap();
+    let output = temp.path().join("out.git");
+    let index = temp.path().join("index.json");
+    let dropped = Arc::new(AtomicBool::new(false));
+    let reads = Arc::new(AtomicUsize::new(0));
+    let build = build(&sources, &output, &index, "ordinances");
+    let count = sources.len();
+    let input = Input { sources, dropped: dropped.clone(), reads: reads.clone() };
+    INPUT_DROP.with(|state| *state.borrow_mut() = Some(dropped.clone()));
+    APPLIED.with(|value| value.set(0));
+    let result = build_enforcement(build, move |number| input.read(number), &mut RunRecord::default());
+    INPUT_DROP.with(|state| state.borrow_mut().take());
+    result.unwrap();
+    assert!(dropped.load(Ordering::SeqCst));
+    assert!(reads.load(Ordering::SeqCst) > count);
+    assert!(APPLIED.with(|value| value.get()) >= 2);
+}
+
+pub(super) fn result_pending(pending: &std::sync::atomic::AtomicUsize, workers: usize) {
+    let count = pending.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
+    assert!(count <= workers * 2 + 1, "completed plans accumulated without application");
+}
+
+#[test]
+fn planning_inputs_end_before_replay() {
+    let sources: Vec<_> = (1..=20).map(|number| source(&number.to_string(), number)).collect();
+    compare("ordinances", sources.clone());
+    let temp = tempfile::tempdir().unwrap();
+    let output = temp.path().join("out.git");
+    let index = temp.path().join("index.json");
+    let entered = std::sync::Barrier::new(2);
+    let read = |number: usize| {
+        if number < 2 { entered.wait(); }
+        anyhow::ensure!(number != 0, "low source error");
+        Ok((sources[number].clone(), None))
+    };
+    let hook = |stage: &str| { anyhow::ensure!(stage != "store-write", "fatal store error"); Ok(()) };
+    let mut record = RunRecord::default();
+    let error = build_enforcement_with(build(&sources, &output, &index, "ordinances"), read, &mut record, &hook).unwrap_err();
+    assert_eq!(error.to_string(), "fatal store error");
+    assert!(!output.exists());
+    assert!(!record.plan_store.unwrap().exists());
+}

@@ -420,12 +420,13 @@ fn compile_enforcement(cli: &Cli, manifest: &Path, record: &mut RunRecord) -> Re
         .map(|ops| LlmLedger::read(ops, "admrules"))
         .transpose()?;
     let list = list_sources(&cli.cache_dir, cli.limit)?;
-    let cache = cli.cache_dir.as_path();
-    let read = |number: usize| -> Result<(SourceRevision, Option<_>)> {
-        let (path, canonical_path) = &list.rules[number];
+    let cache = cli.cache_dir.clone();
+    let rules = list.rules;
+    let read = move |number: usize| -> Result<(SourceRevision, Option<_>)> {
+        let (path, canonical_path) = &rules[number];
         let (xml, rule) = load_admrule(path, file_stem(path))?;
         Ok((
-            date_source(cache, path, xml, &rule, canonical_path.clone())?,
+            date_source(&cache, path, xml, &rule, canonical_path.clone())?,
             None,
         ))
     };
@@ -442,7 +443,7 @@ fn compile_enforcement(cli: &Cli, manifest: &Path, record: &mut RunRecord) -> Re
             unparsable: list.skipped,
             manifest: serde_json::json!({"schema_version":1,"head_commit_sha":""}),
         },
-        &read,
+        read,
         record,
     )
 }

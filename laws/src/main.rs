@@ -579,9 +579,11 @@ fn run_with_record(cli: Cli, record: &mut RunRecord) -> Result<()> {
             orphan_children: &diagnostics.orphan_children,
             by_type: &diagnostics.by_type,
         };
-        let read = |number: usize| -> Result<(SourceRevision, Option<Prepared>)> {
-            let (source, prepared) =
-                prepare_date_source(&cli.cache_dir, &entries[number], true, true)?;
+        let listed = entries.iter().map(listed_source).collect();
+        let manifest = serde_json::to_value(&manifest)?;
+        let cache = cli.cache_dir.clone();
+        let read = move |number: usize| -> Result<(SourceRevision, Option<Prepared>)> {
+            let (source, prepared) = prepare_date_source(&cache, &entries[number], true, true)?;
             Ok((source, Some(prepared)))
         };
         let result = build_enforcement(
@@ -592,12 +594,12 @@ fn run_with_record(cli: Cli, record: &mut RunRecord) -> Result<()> {
                 readme: REPOSITORY_README,
                 llm: None,
                 fixed_point: false,
-                sources: entries.iter().map(listed_source).collect(),
+                sources: listed,
                 list_error: None,
                 unparsable: Vec::new(),
-                manifest: serde_json::to_value(&manifest)?,
+                manifest,
             },
-            &read,
+            read,
             record,
         );
         result?;

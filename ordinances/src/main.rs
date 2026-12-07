@@ -451,11 +451,20 @@ struct SourceDescriptor {
     priority: u8,
     hash: String,
     serial: String,
-    canonical_path: String,
     conflict: Option<String>,
 }
 
-impl SourceDescriptor {
+struct ReaderSource {
+    path: PathBuf,
+    priority: u8,
+    hash: String,
+    serial: String,
+    canonical_path: String,
+    conflict: Option<String>,
+    identity: String,
+}
+
+impl ReaderSource {
     fn read(&self, cache: &Path) -> Result<SourceRevision> {
         let key = self
             .path
@@ -494,20 +503,15 @@ impl SourceDescriptor {
             copy_conflict: self.conflict.clone(),
         })
     }
-
-    fn bytes(&self) -> Result<Vec<u8>> {
-        let bytes = fs::read(&self.path)
-            .with_context(|| format!("failed to read {}", self.path.display()))?;
-        anyhow::ensure!(
-            sha256(&bytes) == self.hash,
-            "source changed: {}",
-            self.path.display()
-        );
-        Ok(bytes)
-    }
 }
 
-fn list_date_sources(cache: &Path, limit: Option<usize>) -> Result<Vec<SourceDescriptor>> {
+fn checked_source_bytes(path: &Path, hash: &str) -> Result<Vec<u8>> {
+    let bytes = fs::read(path).with_context(|| format!("failed to read {}", path.display()))?;
+    anyhow::ensure!(sha256(&bytes) == hash, "source changed: {}", path.display());
+    Ok(bytes)
+}
+
+fn list_date_sources(cache: &Path, limit: Option<usize>) -> Result<Vec<ReaderSource>> {
     let mut files = read_xml_files(cache)?;
     if let Some(limit) = limit {
         files.truncate(limit);
@@ -574,7 +578,6 @@ fn list_date_sources(cache: &Path, limit: Option<usize>) -> Result<Vec<SourceDes
             priority,
             hash: sha256(&xml),
             serial,
-            canonical_path: String::new(),
             conflict: None,
         });
     }
@@ -583,8 +586,8 @@ fn list_date_sources(cache: &Path, limit: Option<usize>) -> Result<Vec<SourceDes
         let kept = primary[serial].1;
         let mut note = None;
         for index in indexes.iter().copied().filter(|index| *index != kept) {
-            let kept_bytes = parsed[kept].bytes()?;
-            let other_bytes = parsed[index].bytes()?;
+            let kept_bytes = checked_source_bytes(&parsed[kept].path, &parsed[kept].hash)?;
+            let other_bytes = checked_source_bytes(&parsed[index].path, &parsed[index].hash)?;
             if kept_bytes == other_bytes {
                 continue;
             }
@@ -617,9 +620,14 @@ fn list_date_sources(cache: &Path, limit: Option<usize>) -> Result<Vec<SourceDes
         .into_iter()
         .enumerate()
         .filter(|(index, _)| !merged.contains(index))
-        .map(|(_, mut source)| {
-            source.canonical_path = paths[&source.serial].clone();
-            source
+        .map(|(_, source)| ReaderSource {
+            canonical_path: paths[&source.serial].clone(),
+            identity: source.ordinance.id.clone(),
+            path: source.path,
+            priority: source.priority,
+            hash: source.hash,
+            serial: source.serial,
+            conflict: source.conflict,
         })
         .collect())
 }
@@ -635,16 +643,13 @@ fn compile_enforcement(cli: &Cli, manifest: &Path, record: &mut RunRecord) -> Re
     let listed = sources
         .iter()
         .map(|source| ListedSource {
-            identity: source.ordinance.id.clone(),
+            identity: source.identity.clone(),
             revision: source.serial.clone(),
             sha256: source.hash.clone(),
         })
         .collect();
-    let read = |number: usize| {
-        sources[number]
-            .read(&cli.cache_dir)
-            .map(|source| (source, None))
-    };
+    let cache = cli.cache_dir.clone();
+    let read = move |number: usize| sources[number].read(&cache).map(|source| (source, None));
     build_enforcement(
         EnforcementBuild {
             dataset: "ordinances",
@@ -658,7 +663,7 @@ fn compile_enforcement(cli: &Cli, manifest: &Path, record: &mut RunRecord) -> Re
             unparsable: Vec::new(),
             manifest: serde_json::json!({"schema_version":1,"head_commit_sha":""}),
         },
-        &read,
+        read,
         record,
     )
 }
@@ -2148,6 +2153,11 @@ mod tests {
     }
 
     #[test]
+    fn planning_inputs_end_before_replay() {
+        assert!(std::mem::size_of::<ReaderSource>() < std::mem::size_of::<Ordinance>());
+    }
+
+    #[test]
     fn source_change_is_rejected_in_copy_comparison_and_reread() {
         let temp = tempfile::tempdir().unwrap();
         let cache = temp.path();
@@ -2158,8 +2168,7 @@ mod tests {
         changed.push(b' ');
         fs::write(&path, changed).unwrap();
         assert!(
-            sources[0]
-                .bytes()
+            checked_source_bytes(&sources[0].path, &sources[0].hash)
                 .unwrap_err()
                 .to_string()
                 .contains("source changed")

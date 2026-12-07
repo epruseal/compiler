@@ -93,7 +93,7 @@ fn max_rss(who: libc::c_int) -> i64 {
 /// when `read` resolves), `replay` and `publish_enforcement` with the same sources.
 pub fn build_enforcement(
     build: EnforcementBuild<'_>,
-    read: ReadSource<'_>,
+    read: impl Fn(usize) -> Result<(SourceRevision, Option<Prepared>)> + Sync,
     record: &mut RunRecord,
 ) -> Result<()> {
     build_enforcement_with(build, read, record, &|_| Ok(()))
@@ -102,7 +102,7 @@ pub fn build_enforcement(
 /// `build_enforcement` with a hook that tests use to make a step fail.
 fn build_enforcement_with(
     build: EnforcementBuild<'_>,
-    read: ReadSource<'_>,
+    read: impl Fn(usize) -> Result<(SourceRevision, Option<Prepared>)> + Sync,
     record: &mut RunRecord,
     hook: &(dyn Fn(&str) -> Result<()> + Sync),
 ) -> Result<()> {
@@ -488,7 +488,7 @@ impl<'a> DiskPlan<'a> {
     fn run(
         &mut self,
         build: EnforcementBuild<'_>,
-        read: ReadSource<'_>,
+        read: impl Fn(usize) -> Result<(SourceRevision, Option<Prepared>)> + Sync,
         record: &mut RunRecord,
     ) -> Result<()> {
         let EnforcementBuild {
@@ -515,7 +515,7 @@ impl<'a> DiskPlan<'a> {
         let mut rule2_off = BTreeSet::new();
         let mut failure = list_error.map(|error| (self.listed.len(), error));
         let all: Vec<u32> = (0..self.identities.len() as u32).collect();
-        self.plan_identities(&all, read, &excluded, &rule2_off, &mut failure)?;
+        self.plan_identities(&all, &read, &excluded, &rule2_off, &mut failure)?;
         if let Some((_, error)) = failure {
             return Err(error);
         }
@@ -554,11 +554,15 @@ impl<'a> DiskPlan<'a> {
                 .copied()
                 .filter(|identity| changed.contains(&*self.identities[*identity as usize].name))
                 .collect();
-            self.plan_identities(&again, read, &excluded, &rule2_off, &mut failure)?;
+            self.plan_identities(&again, &read, &excluded, &rule2_off, &mut failure)?;
             if let Some((_, error)) = failure {
                 return Err(error);
             }
         };
+        drop(read);
+        drop(std::mem::take(&mut self.listed));
+        #[cfg(test)]
+        disk_plan_tests::inputs_released(self);
         // P3.
         let (head, staged) = self.replay(output, readme, &order, record)?;
         // P4 and the publication.
@@ -594,14 +598,20 @@ impl<'a> DiskPlan<'a> {
             rule2_off,
             limit: &limit,
         };
+        let mut refs: Vec<_> = self.identities.iter().map(|identity| identity.refs).collect();
+        #[cfg(test)]
+        let pending = AtomicUsize::new(0);
         let mut fatal = None;
         let mut plan_failure: Option<(usize, anyhow::Error)> = None;
-        let mut planned = Vec::new();
         std::thread::scope(|scope| {
             let (sender, receiver) = std::sync::mpsc::sync_channel(workers);
+            #[cfg(test)]
+            disk_plan_tests::bounded_results(workers);
             for _ in 0..workers {
                 let sender = sender.clone();
                 let (worker, next) = (&worker, &next);
+                #[cfg(test)]
+                let pending = &pending;
                 scope.spawn(move || {
                     loop {
                         let at = next.fetch_add(1, Ordering::SeqCst);
@@ -610,6 +620,8 @@ impl<'a> DiskPlan<'a> {
                         };
                         let result = worker.plan(*identity);
                         let stop = result.is_err();
+                        #[cfg(test)]
+                        disk_plan_tests::result_pending(pending, workers);
                         if sender.send(result).is_err() || stop {
                             break;
                         }
@@ -618,8 +630,23 @@ impl<'a> DiskPlan<'a> {
             }
             drop(sender);
             for result in receiver {
+                #[cfg(test)]
+                let expected = match &result {
+                    Ok(Planned::Done(plan)) => plan.rows.first().map(|(number, row)| (*number, row.input)),
+                    _ => None,
+                };
                 match result {
-                    Ok(Planned::Done(plan)) => planned.push(plan),
+                    Ok(Planned::Done(plan)) => {
+                        for (number, row) in plan.rows {
+                            self.rows[number as usize] = row;
+                        }
+                        for (revision, record) in plan.revisions {
+                            self.revisions[revision as usize].record = record;
+                        }
+                        refs[plan.identity as usize] = plan.refs;
+                        #[cfg(test)]
+                        disk_plan_tests::result_applied();
+                    }
                     Ok(Planned::Skipped) => {}
                     Ok(Planned::PlanFailed(at, error)) => {
                         if plan_failure.as_ref().is_none_or(|(known, _)| at < *known) {
@@ -637,6 +664,12 @@ impl<'a> DiskPlan<'a> {
                         fatal.get_or_insert(error);
                     }
                 }
+                #[cfg(test)]
+                if let Some((number, input)) = expected {
+                    assert_eq!(self.rows[number as usize].input, input, "result was not applied immediately");
+                }
+                #[cfg(test)]
+                pending.fetch_sub(1, Ordering::SeqCst);
             }
         });
         if let Some(error) = fatal {
@@ -645,14 +678,8 @@ impl<'a> DiskPlan<'a> {
         if failure.is_none() && let Some((_, error)) = plan_failure {
             return Err(error);
         }
-        for plan in planned {
-            for (number, row) in plan.rows {
-                self.rows[number as usize] = row;
-            }
-            for (revision, record) in plan.revisions {
-                self.revisions[revision as usize].record = record;
-            }
-            self.identities[plan.identity as usize].refs = plan.refs;
+        for (identity, refs) in self.identities.iter_mut().zip(refs) {
+            identity.refs = refs;
         }
         Ok(())
     }
