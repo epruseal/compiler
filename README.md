@@ -83,6 +83,9 @@ transaction은 직렬화 입력 8 MiB마다 나누며 이를 넘는 단일 기�
 기본 공포일 빌드와 `--validate`는 기존 전체 메모리 경로를 유지합니다.
 설계와 받아들임 기준은 [디스크 날짜 계획](docs/disk-date-plan.md)에 있습니다.
 
+실행 중에는 stderr에 진행 줄을 씁니다.
+identity 계획은 1000개마다 `P1: <처리 수>/<그 회차 대상 수> identities planned`, replay는 날짜 원천 10000개마다 `P3: <처리 수> dated sources replayed`를 씁니다.
+진행 줄은 manifest, 진단 파일, Git 출력과 종료 코드를 바꾸지 않습니다.
 실행은 stderr에 `run record: {JSON}`을 씁니다.
 `compiler_max_rss_kib`는 컴파일러의 생애 최대 RSS이고, `children_max_rss_kib`는 회수한 자식들의 최대 RSS입니다.
 두 값의 단위는 KiB입니다.
