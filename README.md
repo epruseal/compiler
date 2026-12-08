@@ -75,7 +75,7 @@ cargo build --workspace --release
 공유 build는 reader를 소유하며 마지막 고정점 검증 뒤 원천 목록과 reader를 해제합니다.
 작업자는 상한이 있는 채널로 결과를 보내고 수신자는 완료한 identity를 즉시 적용합니다.
 모든 작업자를 회수하고 오류를 판정한 성공 회차만 다음 단계로 넘깁니다.
-원천·판본 기록, 두 순위와 본문 최초 등록은 계획 저장소의 SQLite에 둡니다.
+원천과 판본 기록, 두 순위와 본문 최초 등록은 계획 저장소의 SQLite에 둡니다.
 정렬은 기존 comparator와 같은 binary key를 쓰고 순서는 DB cursor로 읽습니다.
 SQLite 연결은 하나이며 페이지 캐시 설정 예산은 8 MiB, mmap 설정은 0입니다.
 transaction은 직렬화 입력 8 MiB마다 나누며 이를 넘는 단일 기록은 따로 처리합니다.
@@ -95,8 +95,8 @@ Git 자식 각각의 메모리는 실행 중 `/proc/<pid>/status`의 `VmHWM` 표
 본문 참조를 검증하는 Git `rev-list`와 `cat-file`은 실행 인자로 `core.packedGitWindowSize=16m`와 `core.packedGitLimit=128m`를 받습니다.
 이 제한은 Git의 pack mmap에만 적용하며 전역 Git 설정이나 Rust writer의 pack 색인은 바꾸지 않습니다.
 도달 커밋과 blob 식별자, SHA-256 검증은 그대로 수행합니다.
-`plan_store_max_bytes`는 본문 파일·임시 manifest의 기록량과 종료 시 관측한 저장소 파일 크기 합계 중 큰 값이며 단위는 바이트입니다.
-종료 관측에는 남아 있는 DB·journal을 포함하지만 삭제된 임시 파일과 내부 순간 물리 peak를 보장하지 않습니다.
+`plan_store_max_bytes`는 본문 파일과 임시 manifest의 기록량과 종료 시 관측한 저장소 파일 크기 합계 중 큰 값이며 단위는 바이트입니다.
+종료 관측에는 남아 있는 DB와 journal을 포함하지만 삭제된 임시 파일과 내부 순간 물리 peak를 보장하지 않습니다.
 `plan_store`와 `staging`은 실행이 생성하거나 생성하려 한 경로입니다.
 해당 단계에 도달하지 않으면 경로는 null입니다.
 

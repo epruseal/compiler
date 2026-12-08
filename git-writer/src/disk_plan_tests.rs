@@ -818,7 +818,6 @@ fn swapped_ranks_are_rejected() {
     assert!(!output.exists());
 }
 
-
 #[test]
 fn laws_secondary_key_order() {
     // One date group, all with a promulgation date: the laws key is name, number, serial.
