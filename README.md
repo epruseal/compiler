@@ -87,8 +87,11 @@ transaction은 직렬화 입력 8 MiB마다 나누며 이를 넘는 단일 기�
 identity 계획은 1000개마다 `P1: <처리 수>/<그 회차 대상 수> identities planned`, replay는 날짜 원천 10000개마다 `P3: <처리 수> dated sources replayed`를 씁니다.
 진행 줄은 manifest, 진단 파일, Git 출력과 종료 코드를 바꾸지 않습니다.
 실행은 stderr에 `run record: {JSON}`을 씁니다.
-`compiler_max_rss_kib`는 컴파일러의 생애 최대 RSS이고, `children_max_rss_kib`는 회수한 자식들의 최대 RSS입니다.
-두 값의 단위는 KiB입니다.
+`compiler_max_rss_kib`는 컴파일러의 생애 최대 RSS이고, `children_max_rss_kib`는 `getrusage(RUSAGE_CHILDREN)`이 돌려준 회수한 자식들의 최대 RSS입니다.
+Linux 기준 두 값의 단위는 KiB입니다.
+Linux에서 vfork나 posix_spawn으로 띄운 자식은 exec 때 부모의 그때까지 최대 RSS를 물려받습니다.
+그래서 `children_max_rss_kib`는 실제 Git 자식 사용량보다 크고 부모 최대값과 같을 수 있습니다.
+Git 자식 각각의 메모리는 실행 중 `/proc/<pid>/status`의 `VmHWM` 표본으로 판정합니다.
 본문 참조를 검증하는 Git `rev-list`와 `cat-file`은 실행 인자로 `core.packedGitWindowSize=16m`와 `core.packedGitLimit=128m`를 받습니다.
 이 제한은 Git의 pack mmap에만 적용하며 전역 Git 설정이나 Rust writer의 pack 색인은 바꾸지 않습니다.
 도달 커밋과 blob 식별자, SHA-256 검증은 그대로 수행합니다.
