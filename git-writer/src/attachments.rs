@@ -791,6 +791,39 @@ mod tests {
         assert!(store.resolve(&link("6"), "").is_err());
     }
 
+    /// The accepted codes are exactly the lists of §3 and §4, written out here on purpose.
+    #[test]
+    fn failure_reason_sets_match_the_specification() {
+        use std::collections::BTreeSet;
+        let fetch: BTreeSet<_> = [
+            "too_many_redirects",
+            "redirect_off_host",
+            "network_error",
+            "too_large",
+            "unexpected_encoding",
+            "empty_body",
+            "truncated",
+            "html_error",
+            "text_error",
+        ]
+        .into_iter()
+        .collect();
+        let convert: BTreeSet<_> = [
+            "unsupported_format",
+            "converter_error",
+            "timeout",
+            "empty_output",
+            "output_too_large",
+        ]
+        .into_iter()
+        .collect();
+        assert_eq!(FETCH_REASONS.into_iter().collect::<BTreeSet<_>>(), fetch);
+        assert_eq!(
+            CONVERT_REASONS.into_iter().collect::<BTreeSet<_>>(),
+            convert
+        );
+    }
+
     /// Every failure code of §3 and §4 is accepted.
     #[test]
     fn known_failure_reasons_are_accepted() {
