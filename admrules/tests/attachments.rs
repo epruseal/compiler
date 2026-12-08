@@ -298,3 +298,93 @@ fn bare_build_and_current_snapshot_render_attachments() {
     let subjects = git(&bare, &["log", "--format=%s"]);
     assert!(!subjects.contains("현행 트리 생성"), "{subjects}");
 }
+
+/// The date index body of the single revision in `<output>.date-index.json`.
+fn index_body(output: &Path) -> Value {
+    let mut path = output.as_os_str().to_os_string();
+    path.push(".date-index.json");
+    let index: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    let revisions = index["date_index"]["revisions"].as_array().unwrap();
+    assert_eq!(revisions.len(), 1, "{index}");
+    revisions[0]["body"].clone()
+}
+
+/// The date plan of a tree build renders with the store, so its inline body is the tree file.
+#[test]
+fn tree_date_index_keeps_the_body_with_attachments() {
+    let fixture = fixture();
+    let markdown = default_markdown(&fixture, true);
+    let body = index_body(&fixture.temp.path().join("tree-true"));
+    assert_eq!(body["kind"], "inline", "{body}");
+    assert_eq!(body["text"].as_str(), Some(markdown.as_str()));
+}
+
+/// The date plan of a bare build renders with the store, so the index points at the commit.
+#[test]
+fn bare_date_index_points_at_the_committed_body_with_attachments() {
+    let fixture = fixture();
+    let bare = fixture.temp.path().join("probe.git");
+    let result = compile(
+        &fixture.cache,
+        &bare,
+        &[
+            "--limit".as_ref(),
+            "1".as_ref(),
+            "--attachments-dir".as_ref(),
+            fixture.attachments.as_os_str(),
+        ],
+    );
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    let body = index_body(&bare);
+    assert_eq!(body["kind"], "git", "{body}");
+    let shown = Command::new("git")
+        .arg("--git-dir")
+        .arg(&bare)
+        .arg("show")
+        .arg(format!("HEAD:{}", body["path"].as_str().unwrap()))
+        .output()
+        .unwrap();
+    let head = String::from_utf8(shown.stdout).unwrap();
+    assert!(head.ends_with(EXPECTED_SECTION));
+    assert_eq!(
+        body["sha256"].as_str(),
+        Some(git_writer::date_index::sha256(head.as_bytes()).as_str())
+    );
+}
+
+/// The enforcement validation renders only the date plan, which must read the store.
+#[test]
+fn enforcement_validate_checks_the_attachment_cache() {
+    let fixture = fixture();
+    let validate = |name: &str| {
+        let manifest = fixture.temp.path().join(format!("{name}.json"));
+        compile(
+            &fixture.cache,
+            &fixture.temp.path().join(name),
+            &[
+                "--commit-date-basis".as_ref(),
+                "enforcement".as_ref(),
+                "--validate".as_ref(),
+                "--manifest".as_ref(),
+                manifest.as_os_str(),
+                "--attachments-dir".as_ref(),
+                fixture.attachments.as_os_str(),
+            ],
+        )
+    };
+    let result = validate("sound");
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    let key_dir = fixture.attachments.join("006").join(STALE);
+    fs::write(key_dir.join("convert.json"), "[]").unwrap();
+    let result = validate("damaged");
+    assert!(!result.status.success());
+    assert!(String::from_utf8_lossy(&result.stderr).contains("convert.json"));
+}

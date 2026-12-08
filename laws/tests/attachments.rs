@@ -265,3 +265,57 @@ fn validate_checks_the_attachment_cache() {
     assert!(stderr.contains("convert.json"), "{stderr}");
     assert!(result.stdout.is_empty());
 }
+
+/// The render chunk holds 500 entries, so 501 laws send the last one through the prefetch
+/// thread. Every committed body, the last one included, carries the attachment section.
+#[test]
+fn every_render_chunk_uses_the_attachment_store() {
+    let temp = tempfile::tempdir().unwrap();
+    let cache = temp.path().join("cache");
+    fs::create_dir_all(cache.join("detail")).unwrap();
+    for number in 1..=501 {
+        let xml = format!(
+            "<법령><기본정보><법령ID>{number:06}</법령ID><공포일자>20240102</공포일자><공포번호>{number}</공포번호><법종구분>법률</법종구분><법령명_한글>청크시험법{number:03}</법령명_한글><시행일자>20240301</시행일자></기본정보><조문><조문단위><조문번호>1</조문번호><조문내용>제1조 원문</조문내용></조문단위></조문><별표><별표단위><별표번호>0001</별표번호><별표구분>별표</별표구분><별표제목>수수료</별표제목><별표서식파일링크>{}</별표서식파일링크></별표단위></별표></법령>",
+            link(CONVERTED)
+        );
+        fs::write(cache.join(format!("detail/{number}.xml")), xml).unwrap();
+    }
+    let attachments = temp.path().join("attachments");
+    write_attachment_cache(&attachments);
+    let bare = temp.path().join("chunks.git");
+    let result = compile(
+        &cache,
+        &bare,
+        &["--attachments-dir".as_ref(), attachments.as_os_str()],
+    );
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    let listed = Command::new("git")
+        .arg("--git-dir")
+        .arg(&bare)
+        .args(["ls-tree", "-r", "-z", "--name-only", "HEAD", "kr"])
+        .output()
+        .unwrap();
+    assert_eq!(
+        listed
+            .stdout
+            .split(|byte| *byte == 0)
+            .filter(|path| !path.is_empty())
+            .count(),
+        501
+    );
+    let missing = Command::new("git")
+        .arg("--git-dir")
+        .arg(&bare)
+        .args(["grep", "-L", "-F", "## 첨부", "HEAD", "--", "kr"])
+        .output()
+        .unwrap();
+    assert!(
+        missing.stdout.is_empty(),
+        "{}",
+        String::from_utf8_lossy(&missing.stdout)
+    );
+}
