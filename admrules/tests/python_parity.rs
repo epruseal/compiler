@@ -2,6 +2,9 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
+#[path = "../../git-writer/tests/fixtures/attachment_cache.rs"]
+mod attachment_cache;
+
 const SAMPLE_XML: &str = r#"<AdmRulService>
   <행정규칙ID>ABC</행정규칙ID>
   <행정규칙일련번호>123</행정규칙일련번호>
@@ -649,5 +652,128 @@ snapshot.reconcile_current_snapshot(output)
             let serial = path.file_stem().unwrap().to_string_lossy();
             assert!(history.contains(&format!("행정규칙일련번호: {serial}")));
         }
+    }
+}
+
+/// Renders one rule with the Python converter and attachment rendering on (pipeline#13).
+fn python_reference_with_attachments(xml: &str, attachments: &Path) -> String {
+    let pipeline = pipeline_dir().expect("legalize-pipeline checkout is required");
+    let script = r#"
+import sys
+from core import attachments
+from admrules import converter
+attachments.configure_rendering(sys.argv[1])
+sys.stdout.write(converter.xml_to_markdown(sys.stdin.read()))
+"#;
+    let output = Command::new(std::env::var("PYTHON").unwrap_or_else(|_| "python".to_string()))
+        .arg("-c")
+        .arg(script)
+        .arg(attachments)
+        .env("PYTHONPATH", &pipeline)
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .and_then(|mut child| {
+            use std::io::Write;
+            child.stdin.as_mut().unwrap().write_all(xml.as_bytes())?;
+            child.wait_with_output()
+        })
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    String::from_utf8(output.stdout).unwrap()
+}
+
+/// The rule files of a Markdown tree by path.
+fn tree_files(root: &Path) -> Vec<(PathBuf, String)> {
+    let mut found = Vec::new();
+    let mut pending = vec![root.to_path_buf()];
+    while let Some(dir) = pending.pop() {
+        for item in fs::read_dir(dir).unwrap() {
+            let path = item.unwrap().path();
+            if path.is_dir() {
+                pending.push(path);
+            } else if path.file_name().is_some_and(|name| name == "본문.md") {
+                let text = fs::read_to_string(&path).unwrap();
+                found.push((path, text));
+            }
+        }
+    }
+    found.sort();
+    found
+}
+
+/// With attachments the frontmatter keys and the `## 첨부` section match Python, also on the
+/// attachment-only path.
+#[test]
+fn attachment_rendering_matches_python_pipeline_converter() {
+    use attachment_cache::*;
+    let Some(pipeline) = pipeline_dir() else {
+        eprintln!("skipping Python parity test: legalize-pipeline checkout not found");
+        return;
+    };
+    assert!(
+        pipeline.join("core/attachments.py").is_file(),
+        "legalize-pipeline checkout has no core/attachments.py: {}",
+        pipeline.display()
+    );
+    let temp = tempfile::tempdir().unwrap();
+    let attachments = temp.path().join("attachments");
+    write_attachment_cache(&attachments);
+    let regular = SAMPLE_XML
+        .replace("flSeq=1<", &format!("flSeq={CONVERTED}<"))
+        .replace("flSeq=2<", &format!("flSeq={FETCH_FAILED}<"))
+        .replace("flSeq=3<", &format!("flSeq={CONVERT_FAILED}<"))
+        .replace(
+            "  </별표>",
+            &format!(
+                "    <별표단위><별표번호>0002</별표번호><별표구분>별표</별표구분><별표제목> </별표제목><별표서식파일링크>{}</별표서식파일링크></별표단위>\n    <별표단위><별표번호>0003</별표번호><별표구분>별표</별표구분><별표제목><![CDATA[줄\r\n바꿈\t]]></별표제목><별표서식PDF파일링크>{}</별표서식PDF파일링크></별표단위>\n    <별표단위><별표번호>0004</별표번호><별표서식파일링크>{}</별표서식파일링크></별표단위>\n    <별표단위><별표번호>0005</별표번호><별표서식파일링크>{LINK_ERROR}</별표서식파일링크></별표단위>\n  </별표>",
+                link(CONVERTED_SECOND),
+                link(CONVERTED),
+                link(UNCONVERTED),
+            ),
+        );
+    let attachment_only = SAMPLE_XML
+        .replace("123", "124")
+        .replace("ABC", "ONLY")
+        .replace("공공데이터 관리지침", "원문 첨부 지침")
+        .replace("<조문내용>제1조 목적</조문내용>", &format!(
+            "<첨부파일><첨부파일명>원문 첫째</첨부파일명><첨부파일링크>{}</첨부파일링크><첨부파일명>원문 둘째</첨부파일명><첨부파일링크>{}</첨부파일링크></첨부파일>",
+            link(CONVERTED_SECOND),
+            link(NOT_FETCHED),
+        ));
+
+    for (name, xml) in [("regular", regular), ("attachment-only", attachment_only)] {
+        let cache = temp.path().join(format!("{name}-cache"));
+        let output = temp.path().join(format!("{name}-out"));
+        fs::create_dir(&cache).unwrap();
+        fs::write(cache.join("1.xml"), &xml).unwrap();
+        let build = Command::new(env!("CARGO_BIN_EXE_admrule-kr-compiler"))
+            .arg(&cache)
+            .arg("-o")
+            .arg(&output)
+            .arg("--tree")
+            .arg("--attachments-dir")
+            .arg(&attachments)
+            .output()
+            .unwrap();
+        assert!(
+            build.status.success(),
+            "{}",
+            String::from_utf8_lossy(&build.stderr)
+        );
+        let files = tree_files(&output);
+        assert_eq!(files.len(), 1, "{name}: {files:?}");
+        let actual = &files[0].1;
+        assert!(actual.contains("\n## 첨부\n"), "{name}: {actual}");
+        assert_eq!(
+            actual,
+            &python_reference_with_attachments(&xml, &attachments),
+            "{name}"
+        );
     }
 }
