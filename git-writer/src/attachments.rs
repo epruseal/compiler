@@ -20,6 +20,28 @@ use crate::date_index::sha256;
 /// Source formats that the fetch step records (§3 of the specification).
 const SOURCE_FORMATS: [&str; 8] = ["ole", "hwp3", "zip", "pdf", "png", "jpeg", "gif", "unknown"];
 
+/// Fetch failure codes of §3, besides `http_` with three digits.
+const FETCH_REASONS: [&str; 9] = [
+    "too_many_redirects",
+    "redirect_off_host",
+    "network_error",
+    "too_large",
+    "unexpected_encoding",
+    "empty_body",
+    "truncated",
+    "html_error",
+    "text_error",
+];
+
+/// Conversion failure codes of §4.
+const CONVERT_REASONS: [&str; 5] = [
+    "unsupported_format",
+    "converter_error",
+    "timeout",
+    "empty_output",
+    "output_too_large",
+];
+
 /// Returns the cache key of an attachment link, or `None` for a link error (§1).
 ///
 /// The algorithm works on the string as it is: no percent decoding and no URL library.
@@ -378,6 +400,13 @@ impl MetaRecord {
             }
             "failed" => {
                 let reason = nonempty_text(map, "reason")?;
+                let http = reason.strip_prefix("http_").is_some_and(|code| {
+                    code.len() == 3 && code.bytes().all(|b| b.is_ascii_digit())
+                });
+                ensure!(
+                    http || FETCH_REASONS.contains(&reason.as_str()),
+                    "unknown fetch failure reason: {reason:?}"
+                );
                 match map.get("http_status") {
                     Some(Value::Null) => {}
                     Some(value) if as_integer(value).is_some() => {}
@@ -425,10 +454,17 @@ impl ConvertRecord {
                     size: size as u64,
                 })
             }
-            "failed" => Ok(Self::Failed {
-                source_sha256,
-                reason: nonempty_text(map, "reason")?,
-            }),
+            "failed" => {
+                let reason = nonempty_text(map, "reason")?;
+                ensure!(
+                    CONVERT_REASONS.contains(&reason.as_str()),
+                    "unknown conversion failure reason: {reason:?}"
+                );
+                Ok(Self::Failed {
+                    source_sha256,
+                    reason,
+                })
+            }
             other => bail!("unknown status: {other:?}"),
         }
     }
@@ -500,7 +536,7 @@ mod tests {
     use super::*;
 
     /// The vectors of §1, shared with the Python tests.
-    const LINK_VECTORS: [(&str, Option<&str>); 17] = [
+    const LINK_VECTORS: [(&str, Option<&str>); 18] = [
         (
             "https://www.law.go.kr/LSW/flDownload.do?flSeq=157579739",
             Some("157579739"),
@@ -521,6 +557,7 @@ mod tests {
         ),
         ("https://user@www.law.go.kr/flDownload.do?flSeq=1", None),
         ("https://www.law.go.kr:8443/flDownload.do?flSeq=1", None),
+        ("https://a:1.law.go.kr/flDownload.do?flSeq=1", None),
         ("https://www.law.go.kr/LSW/flDownload.do?flSeq=12a", None),
         (
             "https://www.law.go.kr/LSW/flDownload.do?flSeq=1&flSeq=2",
@@ -754,6 +791,76 @@ mod tests {
         assert!(store.resolve(&link("6"), "").is_err());
     }
 
+    /// Every failure code of §3 and §4 is accepted.
+    #[test]
+    fn known_failure_reasons_are_accepted() {
+        let temp = tempfile::tempdir().unwrap();
+        let store = AttachmentStore::open(temp.path()).unwrap();
+        for reason in FETCH_REASONS
+            .iter()
+            .copied()
+            .chain(["http_404", "http_000"])
+        {
+            let meta = serde_json::json!({"schema": 1, "key": "9", "url": "u", "status": "failed",
+                "reason": reason, "http_status": null, "fetched_at": "t", "attempts": 3});
+            key_dir(temp.path(), "9", Some(&meta.to_string()), None);
+            let resolved = store.resolve(&link("9"), "").unwrap();
+            assert_eq!(resolved.source_reason.as_deref(), Some(reason));
+        }
+        for reason in CONVERT_REASONS {
+            let convert = serde_json::json!({"schema": 1, "status": "failed",
+                "source_sha256": SOURCE, "converter": "kordoc 1", "reason": reason});
+            key_dir(
+                temp.path(),
+                "8",
+                Some(&ok_meta("8", SOURCE)),
+                Some(&convert.to_string()),
+            );
+            let resolved = store.resolve(&link("8"), "").unwrap();
+            assert_eq!(resolved.convert_reason.as_deref(), Some(reason));
+        }
+    }
+
+    /// A size that differs while the SHA-256 matches is still damage.
+    #[test]
+    fn converted_markdown_size_alone_is_checked() {
+        let temp = tempfile::tempdir().unwrap();
+        let store = AttachmentStore::open(temp.path()).unwrap();
+        let text = "#### 표\n";
+        let mut convert = serde_json::from_str::<Value>(&ok_convert(SOURCE, text)).unwrap();
+        convert["size"] = (text.len() + 1).into();
+        let dir = key_dir(
+            temp.path(),
+            "6",
+            Some(&ok_meta("6", SOURCE)),
+            Some(&convert.to_string()),
+        );
+        fs::write(dir.join("converted.md"), text).unwrap();
+        let error = store.resolve(&link("6"), "").unwrap_err();
+        assert!(error.to_string().contains("does not match"), "{error:#}");
+    }
+
+    /// A record that exists but cannot be read stops the build; only a missing file is a state.
+    #[test]
+    fn unreadable_records_are_errors() {
+        let temp = tempfile::tempdir().unwrap();
+        let store = AttachmentStore::open(temp.path()).unwrap();
+        let dir = key_dir(temp.path(), "5", None, None);
+        fs::create_dir(dir.join("meta.json")).unwrap();
+        let error = store.resolve(&link("5"), "").unwrap_err();
+        assert!(error.to_string().contains("failed to read"), "{error:#}");
+        assert!(error.to_string().contains("meta.json"), "{error:#}");
+
+        let dir = key_dir(temp.path(), "4", Some(&ok_meta("4", SOURCE)), None);
+        fs::create_dir(dir.join("convert.json")).unwrap();
+        let error = store.resolve(&link("4"), "").unwrap_err();
+        assert!(error.to_string().contains("convert.json"), "{error:#}");
+
+        // A file in place of the shard directory is not a missing record either.
+        fs::write(temp.path().join("003"), "").unwrap();
+        assert!(store.resolve(&link("3"), "").is_err());
+    }
+
     #[test]
     fn open_requires_a_directory() {
         let temp = tempfile::tempdir().unwrap();
@@ -798,6 +905,26 @@ mod tests {
         meta_case("attempts zero", &ok, "attempts", Some(0.into()));
         meta_case("reason empty", &failed, "reason", Some("".into()));
         meta_case("reason missing", &failed, "reason", None);
+        meta_case("reason unknown", &failed, "reason", Some("blocked".into()));
+        meta_case(
+            "reason http 2 digits",
+            &failed,
+            "reason",
+            Some("http_40".into()),
+        );
+        meta_case(
+            "reason http 4 digits",
+            &failed,
+            "reason",
+            Some("http_4040".into()),
+        );
+        meta_case(
+            "reason http letters",
+            &failed,
+            "reason",
+            Some("http_4x4".into()),
+        );
+        meta_case("reason case", &failed, "reason", Some("HTML_ERROR".into()));
         meta_case(
             "http_status string",
             &failed,
@@ -845,6 +972,18 @@ mod tests {
         convert_case("size zero", &convert, "size", Some(0.into()));
         convert_case("converter missing", &convert, "converter", None);
         convert_case("reason empty", &convert_failed, "reason", Some("".into()));
+        convert_case(
+            "reason unknown",
+            &convert_failed,
+            "reason",
+            Some("crashed".into()),
+        );
+        convert_case(
+            "reason of fetch",
+            &convert_failed,
+            "reason",
+            Some("html_error".into()),
+        );
         convert_case(
             "converter number",
             &convert_failed,
