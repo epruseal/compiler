@@ -526,6 +526,10 @@ fn run_with_record(cli: Cli, record: &mut RunRecord) -> Result<()> {
         if enforcement {
             date_plan()?;
         }
+        // A validation renders no body, so it checks the attachment cache on its own.
+        if let Some(store) = &attachments {
+            check_attachments(&entries, store)?;
+        }
         let report = ValidationReport {
             total_xml: diagnostics.total_xml,
             unparsable: &diagnostics.unparsable,
@@ -869,6 +873,28 @@ fn prepare_date_source(
         };
     }
     Ok((source, prepared))
+}
+
+/// Resolves every attachment of every entry, so `--validate` stops on a damaged cache like a
+/// build does.
+fn check_attachments(entries: &[PlannedEntry], store: &AttachmentStore) -> Result<()> {
+    entries.par_iter().try_for_each(|entry| {
+        let xml = read_law_xml(&entry.source_path)?;
+        let body = parse_law_body_at(&xml, &entry.source_path)?;
+        git_writer::attachments::resolve_all(
+            Some(store),
+            body.attachments
+                .iter()
+                .map(|attachment| (attachment.file_link.as_str(), attachment.pdf_link.as_str())),
+        )
+        .with_context(|| {
+            format!(
+                "invalid attachment cache for {}",
+                entry.source_path.display()
+            )
+        })?;
+        Ok(())
+    })
 }
 
 /// Reads source bytes with the original path in the error chain.

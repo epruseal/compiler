@@ -96,8 +96,8 @@ fn fixture_units() -> String {
         unit("0002", "별표", "실패", &link(CONVERT_FAILED), ""),
         unit("0003", "별지", "미변환 서식", &link(UNCONVERTED), ""),
         unit("0004", "별표", "수집 실패", &link(FETCH_FAILED), ""),
-        unit("0005", "별표", "미수집", &link(NOT_FETCHED), ""),
-        unit("0006", "별표", "낡은 변환", &link(STALE), ""),
+        unit("0089", "별표", "미수집", &link(NOT_FETCHED), ""),
+        unit("12", "별표", "낡은 변환", &link(STALE), ""),
         unit("0007", "별표", "링크 오류", LINK_ERROR, ""),
         unit("0008", "서식", "", "", &link(CONVERTED_SECOND)),
     ]
@@ -231,6 +231,9 @@ fn law_with_attachment_rendering_matches_python() {
     assert!(actual.contains("\n### 서식 0008\n\n서식 본문 둘째 줄\n"));
     assert!(actual.contains("  원문키: '1001'\n"));
     assert!(actual.contains("  원문상태: 링크오류\n"));
+    // Number strings that YAML would read as numbers keep the quote rule on both sides.
+    assert!(actual.contains("- 별표번호: '0089'\n"));
+    assert!(actual.contains("- 별표번호: '12'\n"));
     assert_eq!(
         actual,
         python_markdown(&pipeline, &cache, Some(&attachments))

@@ -234,3 +234,34 @@ fn damaged_attachment_cache_is_a_build_error() {
     assert!(!result.status.success());
     assert!(String::from_utf8_lossy(&result.stderr).contains("not a directory"));
 }
+
+/// `--validate` resolves the attachments without rendering and fails on damage.
+#[test]
+fn validate_checks_the_attachment_cache() {
+    let fixture = fixture();
+    let validate = |name: &str| {
+        compile(
+            &fixture.cache,
+            &fixture.temp.path().join(name),
+            &[
+                "--validate".as_ref(),
+                "--attachments-dir".as_ref(),
+                fixture.attachments.as_os_str(),
+            ],
+        )
+    };
+    let result = validate("sound");
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    let key_dir = fixture.attachments.join("006").join(STALE);
+    fs::write(key_dir.join("convert.json"), "[]").unwrap();
+    let result = validate("damaged");
+    assert_eq!(result.status.code(), Some(1));
+    let stderr = String::from_utf8_lossy(&result.stderr);
+    assert!(stderr.contains("invalid attachment cache"), "{stderr}");
+    assert!(stderr.contains("convert.json"), "{stderr}");
+    assert!(result.stdout.is_empty());
+}
