@@ -256,10 +256,7 @@ pub fn resolve_all<'a>(
 /// Line breaks in the title become one space each, and only ASCII spaces and tabs are trimmed.
 /// An empty result falls back to `{별표구분} {별표번호}`.
 pub fn heading_line(title: &str, kind: &str, number: &str) -> String {
-    let line = title
-        .replace("\r\n", " ")
-        .replace('\r', " ")
-        .replace('\n', " ");
+    let line = title.replace("\r\n", " ").replace(['\r', '\n'], " ");
     let line = line.trim_matches([' ', '\t']);
     if line.is_empty() {
         format!("{kind} {number}")
