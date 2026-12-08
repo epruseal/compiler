@@ -30,6 +30,7 @@ ordinance-kr-compiler ../.cache/ordinance -o ./another.git
 저장소를 쓰기 전에 캐시 상태만 JSON으로 확인하려면 `--validate`를 사용합니다.
 빌드 결과의 `HEAD`와 엔트리 수는 `--manifest <path>`로 기록할 수 있습니다.
 커밋 날짜 기준을 고르는 `--commit-date-basis`, 날짜 index와 `--llm-ledger`는 [루트 README](../README.md#날짜-기준-옵션의-구현-상태)에 있습니다.
+별표 첨부 원문 캐시를 읽는 `--attachments-dir <DIR>`의 동작과 오류 조건은 [루트 README](../README.md#별표-첨부-원문-렌더링)에 있습니다.
 기존 Markdown tree 디렉토리 출력이 필요하면 `--tree`를 사용합니다.
 
 ```bash
