@@ -66,6 +66,45 @@ cargo build --workspace --release
 `--manifest`를 요구하며 date_index 없는 manifest를 씁니다. 행정규칙/자치법규
 컴파일러의 기존 Markdown tree 출력은 `--tree`로 사용할 수 있습니다.
 
+## 디스크 기반 시행일 빌드
+
+법령, 행정규칙과 자치법규의 `enforcement` 빌드는 원천 목록을 만든 뒤 identity별로 날짜 계획을 조립합니다.
+컴파일러는 본문과 판정 근거를 출력 경로의 형제 디렉터리 `.<출력이름>.plan-<pid>-<시각>`에 저장합니다.
+원천을 다시 읽을 때 최초 SHA-256과 다르면 빌드를 실패시킵니다.
+자치법규 reader는 경로와 사본을 확정한 뒤 다시 쓰지 않는 해석 메타데이터를 버립니다.
+공유 build는 reader를 소유하며 마지막 고정점 검증 뒤 원천 목록과 reader를 해제합니다.
+작업자는 상한이 있는 채널로 결과를 보내고 수신자는 완료한 identity를 즉시 적용합니다.
+모든 작업자를 회수하고 오류를 판정한 성공 회차만 다음 단계로 넘깁니다.
+원천과 판본 기록, 두 순위와 본문 최초 등록은 계획 저장소의 SQLite에 둡니다.
+정렬은 기존 comparator와 같은 binary key를 쓰고 순서는 DB cursor로 읽습니다.
+SQLite 연결은 하나이며 페이지 캐시 설정 예산은 8 MiB, mmap 설정은 0입니다.
+transaction은 직렬화 입력 8 MiB마다 나누며 이를 넘는 단일 기록은 따로 처리합니다.
+내부 순간 물리 디스크 peak는 측정하지 않으며 전체 RSS와 디스크 여유는 별도로 판정합니다.
+기본 공포일 빌드와 `--validate`는 기존 전체 메모리 경로를 유지합니다.
+설계와 받아들임 기준은 [디스크 날짜 계획](docs/disk-date-plan.md)에 있습니다.
+
+실행 중에는 stderr에 진행 줄을 씁니다.
+identity 계획은 1000개마다 `P1: <처리 수>/<그 회차 대상 수> identities planned`, replay는 날짜 원천 10000개마다 `P3: <처리 수> dated sources replayed`를 씁니다.
+진행 줄은 manifest, 진단 파일, Git 출력과 종료 코드를 바꾸지 않습니다.
+실행은 stderr에 `run record: {JSON}`을 씁니다.
+`compiler_max_rss_kib`는 컴파일러의 생애 최대 RSS이고, `children_max_rss_kib`는 `getrusage(RUSAGE_CHILDREN)`이 돌려준 회수한 자식들의 최대 RSS입니다.
+Linux 기준 두 값의 단위는 KiB입니다.
+Linux에서 vfork나 posix_spawn으로 띄운 자식은 exec 때 부모의 그때까지 최대 RSS를 물려받습니다.
+그래서 `children_max_rss_kib`는 실제 Git 자식 사용량보다 크고 부모 최대값과 같을 수 있습니다.
+Git 자식 각각의 메모리는 실행 중 `/proc/<pid>/status`의 `VmHWM` 표본으로 판정합니다.
+본문 참조를 검증하는 Git `rev-list`와 `cat-file`은 실행 인자로 `core.packedGitWindowSize=16m`와 `core.packedGitLimit=128m`를 받습니다.
+이 제한은 Git의 pack mmap에만 적용하며 전역 Git 설정이나 Rust writer의 pack 색인은 바꾸지 않습니다.
+도달 커밋과 blob 식별자, SHA-256 검증은 그대로 수행합니다.
+`plan_store_max_bytes`는 본문 파일과 임시 manifest의 기록량과 종료 시 관측한 저장소 파일 크기 합계 중 큰 값이며 단위는 바이트입니다.
+종료 관측에는 남아 있는 DB와 journal을 포함하지만 삭제된 임시 파일과 내부 순간 물리 peak를 보장하지 않습니다.
+`plan_store`와 `staging`은 실행이 생성하거나 생성하려 한 경로입니다.
+해당 단계에 도달하지 않으면 경로는 null입니다.
+
+정상 종료와 처리한 오류에서는 자기 계획 저장소만 지웁니다.
+강제 종료가 남긴 경로는 다음 실행이 지우지 않습니다.
+운영자는 해당 프로세스의 종료와 경로 소유를 확인한 뒤 잔여 경로를 처리해야 합니다.
+기존 게시 순서와 오류 복구는 바꾸지 않았으며, 실행 기록만으로 자동 정리하지 않습니다.
+
 ## 날짜 기준 옵션의 구현 상태
 
 법령, 행정규칙과 자치법규 컴파일러는

@@ -20,7 +20,10 @@ use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
 use clap::Parser;
-use git_writer::date_index::{DatePlan, Prepared, SourceRevision};
+use git_writer::date_index::{
+    DatePlan, EnforcementBuild, ListedSource, Prepared, RunRecord, SourceRevision,
+    build_enforcement,
+};
 use rayon::prelude::*;
 use rustc_hash::FxHashMap as HashMap;
 use serde::Deserialize;
@@ -121,6 +124,8 @@ struct PlannedEntry {
     kind: EntryKind,
     /// Metadata collected during the cheap planning pass.
     metadata: LawMetadata,
+    /// SHA-256 of the source bytes that the planning pass read; empty unless it was asked for.
+    sha256: String,
 }
 
 /// Fully rendered pass-2 output that is ready to commit.
@@ -277,7 +282,14 @@ fn assign_current_paths(entries: &mut [PlannedEntry]) {
 /// Plans the ordered entry list and collects planning-time diagnostics.
 ///
 /// Extracted from [`run`] so tests can drive pass-1 output without running the full build.
+#[cfg(test)]
 fn plan_and_diagnose(cache_dir: &Path) -> Result<(Vec<PlannedEntry>, Diagnostics)> {
+    plan_and_hash(cache_dir, false)
+}
+
+/// [`plan_and_diagnose`] that also records the SHA-256 of each planned source when `hash` is set:
+/// the source list of an enforcement build (compiler#44).
+fn plan_and_hash(cache_dir: &Path, hash: bool) -> Result<(Vec<PlannedEntry>, Diagnostics)> {
     let detail_dir = cache_dir.join("detail");
     if !detail_dir.is_dir() {
         anyhow::bail!("detail cache not found: {}", detail_dir.display());
@@ -361,6 +373,11 @@ fn plan_and_diagnose(cache_dir: &Path) -> Result<(Vec<PlannedEntry>, Diagnostics
                 path: RepoPathBuf::root_file(String::new()),
                 kind: EntryKind::Root,
                 metadata,
+                sha256: if hash {
+                    git_writer::date_index::sha256(&xml)
+                } else {
+                    String::new()
+                },
             }))
         })
         .collect::<Vec<_>>();
@@ -425,6 +442,17 @@ fn plan_and_diagnose(cache_dir: &Path) -> Result<(Vec<PlannedEntry>, Diagnostics
 
 /// Executes the full two-pass cache-to-Git compilation pipeline.
 fn run(cli: Cli) -> Result<()> {
+    let measured = cli.commit_date_basis == CommitDateBasis::Enforcement && !cli.validate;
+    let mut record = RunRecord::default();
+    let result = run_with_record(cli, &mut record);
+    if measured {
+        record.emit();
+    }
+    result
+}
+
+/// Executes the compiler and updates its enforcement run record.
+fn run_with_record(cli: Cli, record: &mut RunRecord) -> Result<()> {
     let enforcement = cli.commit_date_basis == CommitDateBasis::Enforcement;
     if enforcement && cli.manifest.is_none() {
         anyhow::bail!("--commit-date-basis enforcement requires --manifest <path>");
@@ -440,7 +468,7 @@ fn run(cli: Cli) -> Result<()> {
 
     eprintln!("1. Loading amendment history");
     eprintln!("2. Scanning cache metadata");
-    let (entries, diagnostics) = plan_and_diagnose(&cli.cache_dir)?;
+    let (entries, diagnostics) = plan_and_hash(&cli.cache_dir, enforcement && !cli.validate)?;
     let detail_dir = cli.cache_dir.join("detail");
 
     let destination = if cli.validate {
@@ -532,32 +560,53 @@ fn run(cli: Cli) -> Result<()> {
             "error: expected {expected} entries, got {} (see --expect-laws)",
             entries.len()
         );
+        if enforcement {
+            record.emit();
+        }
         std::process::exit(3);
     }
 
-    let mut dates = date_plan()?;
     if enforcement {
         // Files without valid metadata are not entries. As in the default build, they are
-        // reported in the manifest and `--strict` turns them into an error at the end.
-        let (head, staged) = dates.replay(&cli.output, REPOSITORY_README)?;
+        // reported in the manifest and `--strict` turns them into an error at the end. The
+        // plan goes to a plan store next to the output (compiler#44).
         let manifest = BuildManifest {
             schema_version: 1,
-            head_commit_sha: head.clone(),
+            head_commit_sha: String::new(),
             entries_total: entries.len(),
             unparsable: &diagnostics.unparsable,
             empty_metadata: &diagnostics.empty_metadata,
             orphan_children: &diagnostics.orphan_children,
             by_type: &diagnostics.by_type,
         };
-        dates.publish_enforcement(
-            staged,
-            &head,
-            destination.as_deref().unwrap(),
-            serde_json::to_value(&manifest)?,
-        )?;
+        let listed = entries.iter().map(listed_source).collect();
+        let manifest = serde_json::to_value(&manifest)?;
+        let cache = cli.cache_dir.clone();
+        let read = move |number: usize| -> Result<(SourceRevision, Option<Prepared>)> {
+            let (source, prepared) = prepare_date_source(&cache, &entries[number], true, true)?;
+            Ok((source, Some(prepared)))
+        };
+        let result = build_enforcement(
+            EnforcementBuild {
+                dataset: "laws",
+                output: &cli.output,
+                index: destination.as_deref().unwrap(),
+                readme: REPOSITORY_README,
+                llm: None,
+                fixed_point: false,
+                sources: listed,
+                list_error: None,
+                unparsable: Vec::new(),
+                manifest,
+            },
+            read,
+            record,
+        );
+        result?;
         report_anomalies(on_anomaly, &diagnostics);
         return Ok(());
     }
+    let mut dates = date_plan()?;
 
     //
     // Seed the synthetic history commits that always come before law revisions.
@@ -665,6 +714,49 @@ fn run(cli: Cli) -> Result<()> {
 
     report_anomalies(on_anomaly, &diagnostics);
     Ok(())
+}
+
+/// The listed source (compiler#44) of one planned entry, with the keys of `prepare_date_source`.
+fn listed_source(entry: &PlannedEntry) -> ListedSource {
+    ListedSource {
+        identity: if entry.metadata.law_id.is_empty() {
+            entry.mst.clone()
+        } else {
+            entry.metadata.law_id.clone()
+        },
+        revision: entry.mst.clone(),
+        sha256: entry.sha256.clone(),
+    }
+}
+
+/// The enforcement build of the full plan in memory, the reference of the disk plan in `run`.
+#[cfg(test)]
+fn compile_enforcement_reference(cli: &Cli) -> Result<()> {
+    let (entries, diagnostics) = plan_and_diagnose(&cli.cache_dir)?;
+    let destination = DatePlan::check_destination(&cli.output, cli.manifest.as_deref(), true)?;
+    let items = entries.chunks(DATE_CHUNK_SIZE).flat_map(|chunk| {
+        chunk
+            .par_iter()
+            .map(|entry| prepare_date_source(&cli.cache_dir, entry, true, true))
+            .collect::<Vec<_>>()
+    });
+    let mut dates = DatePlan::from_prepared("laws", true, items)?;
+    let (head, staged) = dates.replay(&cli.output, REPOSITORY_README)?;
+    let manifest = BuildManifest {
+        schema_version: 1,
+        head_commit_sha: head.clone(),
+        entries_total: entries.len(),
+        unparsable: &diagnostics.unparsable,
+        empty_metadata: &diagnostics.empty_metadata,
+        orphan_children: &diagnostics.orphan_children,
+        by_type: &diagnostics.by_type,
+    };
+    dates.publish_enforcement(
+        staged,
+        &head,
+        &destination,
+        serde_json::to_value(&manifest)?,
+    )
 }
 
 /// Strict mode reports cumulative anomalies at the end so operators see the full picture
@@ -815,6 +907,35 @@ mod tests {
     use tempfile::TempDir;
 
     use super::*;
+
+    #[test]
+    fn partitioned_plan_matches_full_plan() {
+        let temp = TempDir::new().unwrap();
+        let cache = temp.path().join("cache");
+        fs::create_dir_all(cache.join("detail")).unwrap();
+        fs::write(cache.join("detail/1.xml"), SAMPLE_XML_1).unwrap();
+        fs::write(cache.join("detail/2.xml"), SAMPLE_XML_2).unwrap();
+        let old = temp.path().join("old.json");
+        let new = temp.path().join("new.json");
+        for (name, manifest) in [("old", &old), ("new", &new)] {
+            let cli = Cli::parse_from([
+                "compiler",
+                cache.to_str().unwrap(),
+                "--output",
+                temp.path().join(name).to_str().unwrap(),
+                "--manifest",
+                manifest.to_str().unwrap(),
+                "--commit-date-basis",
+                "enforcement",
+            ]);
+            if name == "old" {
+                compile_enforcement_reference(&cli).unwrap();
+            } else {
+                run(cli).unwrap();
+            }
+        }
+        assert_eq!(fs::read(old).unwrap(), fs::read(new).unwrap());
+    }
 
     const SAMPLE_XML_1: &str = r#"<?xml version="1.0" encoding="UTF-8"?>
 <법령>

@@ -675,6 +675,45 @@ impl BareRepoWriter {
         )
     }
 
+    /// Writes one blob into the pack before the commit that uses it, so its body need not stay
+    /// in memory until that commit (compiler#44). A blob already in the pack is not written again.
+    pub fn write_blob(&mut self, blob: &PreparedBlob<'_>) -> Result<()> {
+        self.writer.write_precompressed_object(
+            PackObjectKind::Blob,
+            blob.size,
+            blob.sha,
+            blob.compressed,
+        )?;
+        Ok(())
+    }
+
+    /// Commits several files whose blobs `write_blob` already wrote, in one commit using bot
+    /// authorship. The tree and the commit are those of `commit_bot_files` with the same blobs.
+    pub fn commit_bot_blobs(
+        &mut self,
+        files: &[(RepoPathBuf, [u8; 20])],
+        message: &str,
+        time: GitTimestampKst,
+    ) -> Result<()> {
+        let components = files
+            .iter()
+            .map(|(path, _)| validate_path(path.as_str()))
+            .collect::<Result<Vec<_>>>()?;
+        for components in &components {
+            self.root.ensure_can_insert_file(components)?;
+        }
+        for ((_, sha), components) in files.iter().zip(&components) {
+            self.root.insert_file(components, *sha)?;
+        }
+        let bot = GitPerson {
+            name: "legalize-kr-bot",
+            email: "bot@legalize.kr",
+        };
+        let root_sha = self.root.materialize(&mut self.writer)?;
+        self.parent_commit = Some(self.write_commit(root_sha, message, bot, bot, time)?);
+        Ok(())
+    }
+
     /// Commits deletions of generated paths using bot authorship.
     pub fn commit_bot_deletions(
         &mut self,

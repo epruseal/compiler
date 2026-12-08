@@ -73,6 +73,75 @@ fn on_anomaly_fail_exits_with_code_2() {
 }
 
 #[test]
+fn enforcement_expect_laws_exits_before_bodies() {
+    let temp = TempDir::new().unwrap();
+    let cache = temp.path().join("cache");
+    fs::create_dir_all(cache.join("detail")).unwrap();
+    let broken = SAMPLE_XML_ROOT.replace("<조문>", "<조문><broken>");
+    write_sample_xml(&cache.join("detail"), "1", &broken);
+    let output = temp.path().join("output.git");
+    let index = temp.path().join("index.json");
+    let result = Command::new(env!("CARGO_BIN_EXE_legalize-kr-compiler"))
+        .arg(&cache)
+        .arg("-o")
+        .arg(&output)
+        .arg("--manifest")
+        .arg(&index)
+        .args(["--commit-date-basis", "enforcement", "--expect-laws", "999"])
+        .output()
+        .unwrap();
+    assert_eq!(result.status.code(), Some(3));
+    assert!(String::from_utf8_lossy(&result.stderr).contains("expected 999 entries"));
+    assert!(!output.exists());
+    assert!(!index.exists());
+    assert!(!fs::read_dir(temp.path()).unwrap().any(|entry| {
+        entry
+            .unwrap()
+            .file_name()
+            .to_string_lossy()
+            .contains(".plan-")
+    }));
+}
+
+#[test]
+fn first_error_and_exit_code_match_full_plan_cli() {
+    let temp = TempDir::new().unwrap();
+    let cache = temp.path().join("cache");
+    fs::create_dir_all(cache.join("detail")).unwrap();
+    let broken = SAMPLE_XML_ROOT.replace("<조문단위>", "<조문단위><broken>");
+    write_sample_xml(&cache.join("detail"), "1", &broken);
+    write_sample_xml(&cache.join("detail"), "2", &broken);
+    let invoke = |validate| {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_legalize-kr-compiler"));
+        command
+            .arg(&cache)
+            .arg("--output")
+            .arg(temp.path().join("out.git"))
+            .arg("--manifest")
+            .arg(temp.path().join("index.json"))
+            .args(["--commit-date-basis", "enforcement"]);
+        if validate {
+            command.arg("--validate");
+        }
+        command.output().unwrap()
+    };
+    let reference = invoke(true);
+    let disk = invoke(false);
+    assert_eq!(disk.status.code(), reference.status.code());
+    assert_eq!(disk.status.code(), Some(1));
+    let error = |bytes: &[u8]| {
+        String::from_utf8_lossy(bytes)
+            .lines()
+            .skip_while(|line| !line.starts_with("Error:"))
+            .filter(|line| !line.starts_with("run record:"))
+            .collect::<Vec<_>>()
+            .join("\n")
+    };
+    assert_eq!(error(&disk.stderr), error(&reference.stderr));
+    assert!(!temp.path().join("out.git").exists());
+}
+
+#[test]
 fn expect_laws_mismatch_exits_with_code_3() {
     let temp = TempDir::new().unwrap();
     let cache_dir = temp.path().join(".cache");
