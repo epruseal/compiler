@@ -791,6 +791,50 @@ mod tests {
         assert!(store.resolve(&link("6"), "").is_err());
     }
 
+    /// Python and serde_json with float_roundtrip agree at both sides of DBL_MAX.
+    #[test]
+    fn numeric_records_match_the_roundtrip_contract() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("record.json");
+        let maximum = "179769313486231570814527423731704356798070567525844996598917476803157260780028538760589558632766878171540458953514382464234321326889464182768467546703537516986049910576551282076245490090389328944075868508455133942304583236903222948165808559332123348274797826204144723168738177180919299881250404026184124858368";
+        for (token, accepted) in [
+            ("1.7976931348623157e308", true),
+            ("1.7976931348623158e308", true),
+            ("1.79769313486231581e308", false),
+            ("1.7976931348623159e308", false),
+            (maximum, true),
+        ] {
+            for sign in ["", "-"] {
+                fs::write(&path, format!("{{\"extra\":{sign}{token}}}")).unwrap();
+                assert_eq!(read_record(&path).is_ok(), accepted, "{sign}{token}");
+            }
+        }
+        for (token, expected) in [
+            ("18446744073709551615", Some(i128::from(u64::MAX))),
+            ("-9223372036854775808", Some(i128::from(i64::MIN))),
+            ("18446744073709551616", None),
+            ("-9223372036854775809", None),
+            ("-0", None),
+        ] {
+            fs::write(&path, format!("{{\"n\":{token}}}")).unwrap();
+            let record = read_record(&path).unwrap().unwrap();
+            assert_eq!(as_integer(&record["n"]), expected, "{token}");
+        }
+        // Known integer fields keep the full u64 range without an f64 intermediate.
+        let mut meta = serde_json::from_str::<Value>(&ok_meta("7", SOURCE)).unwrap();
+        meta["size"] = u64::MAX.into();
+        meta["attempts"] = u64::MAX.into();
+        let dir = key_dir(temp.path(), "7", Some(&meta.to_string()), None);
+        let record = read_record(&dir.join("meta.json")).unwrap().unwrap();
+        assert!(MetaRecord::check(&record, "7").is_ok());
+        let mut converted = serde_json::from_str::<Value>(&ok_convert(SOURCE, "x\n")).unwrap();
+        converted["size"] = u64::MAX.into();
+        assert!(ConvertRecord::check(converted.as_object().unwrap()).is_ok());
+        let failed = serde_json::json!({"schema":1,"key":"7","url":"u","status":"failed",
+            "reason":"http_404","http_status":u64::MAX,"attempts":u64::MAX,"fetched_at":"t"});
+        assert!(MetaRecord::check(failed.as_object().unwrap(), "7").is_ok());
+    }
+
     /// The accepted codes are exactly the lists of §3 and §4, written out here on purpose.
     #[test]
     fn failure_reason_sets_match_the_specification() {

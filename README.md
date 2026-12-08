@@ -232,6 +232,8 @@ consumer CLI의 날짜 조회(`--date`와 `--date-index`)는 index의 날짜를 
 - 변환 성공 기록이 있는데 `converted.md`가 없거나, 크기나 SHA-256이 `convert.json`과 다르거나, UTF-8이 아닙니다.
 - 없는 파일이 아닌 다른 이유로 기록 파일을 읽지 못합니다.
 
+JSON 숫자는 serde_json의 `float_roundtrip` feature로 읽습니다. i64/u64 범위의 정수는 정수로 보존하고, 범위 밖 정수와 실수는 f64로 반올림합니다. 무한대로 넘치는 값은 추가 필드 안에서도 오류입니다. `-0`은 실수이므로 정수 필드에서 받지 않습니다. Python 기록 판독기도 같은 계약을 따릅니다.
+
 한 데이터 저장소는 처음 빌드한 모드(옵션 켬 또는 끔)를 이후 모든 rebuild와 update에서 그대로 써야 합니다. 권장 순서는 fetch, convert, 그 다음 빌드입니다.
 fetch, convert와 빌드를 같은 캐시에 동시에 돌리지 마세요. 빌드는 키 디렉터리의 `.lock`을 잡지 않으므로, 쓰는 도중의 기록을 읽으면 손상으로 멈추거나 섞인 상태를 렌더링할 수 있습니다.
 Python 변환기와의 바이트 일치는 세 크레이트의 `tests/python_parity.rs`가 확인합니다. 법령 시험은 `laws.converter.law_to_markdown`을 subprocess로 부릅니다. 첨부를 켠 시험은 참조 저장소에 `core/attachments.py`가 있어야 합니다.
