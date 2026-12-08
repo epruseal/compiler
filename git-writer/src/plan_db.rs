@@ -85,8 +85,8 @@ impl PlanDb {
         value: &[u8],
     ) -> anyhow::Result<()> {
         self.budget(value.len())?;
-        self.connection.execute(
-            "INSERT INTO records VALUES (?1,?2,?3,?4) ON CONFLICT(kind,id) DO UPDATE SET identity=excluded.identity,value=excluded.value",
+        self.connection.prepare_cached(
+            "INSERT INTO records VALUES (?1,?2,?3,?4) ON CONFLICT(kind,id) DO UPDATE SET identity=excluded.identity,value=excluded.value")?.execute(
             params![kind, id, identity, value],
         )?;
         if value.len() > BATCH_BYTES {
@@ -96,8 +96,8 @@ impl PlanDb {
     }
 
     pub(super) fn get(&self, kind: u8, id: u32) -> anyhow::Result<Vec<u8>> {
-        Ok(self.connection.query_row(
-            "SELECT value FROM records WHERE kind=?1 AND id=?2",
+        Ok(self.connection.prepare_cached(
+            "SELECT value FROM records WHERE kind=?1 AND id=?2")?.query_row(
             params![kind, id],
             |row| row.get(0),
         )?)
@@ -119,8 +119,8 @@ impl PlanDb {
         blob: &[u8; 20],
     ) -> anyhow::Result<()> {
         self.budget(path.len() + 72)?;
-        self.connection.execute(
-            "INSERT OR IGNORE INTO bodies VALUES (?1,?2,?3,?4)",
+        self.connection.prepare_cached(
+            "INSERT OR IGNORE INTO bodies VALUES (?1,?2,?3,?4)")?.execute(
             params![path, hash.as_slice(), commit.as_slice(), blob.as_slice()],
         )?;
         Ok(())
@@ -133,8 +133,8 @@ impl PlanDb {
     ) -> anyhow::Result<Option<(Vec<u8>, Vec<u8>)>> {
         Ok(self
             .connection
-            .query_row(
-                "SELECT commit_id,blob FROM bodies WHERE path=?1 AND hash=?2",
+            .prepare_cached(
+                "SELECT commit_id,blob FROM bodies WHERE path=?1 AND hash=?2")?.query_row(
                 params![path, hash.as_slice()],
                 |row| Ok((row.get(0)?, row.get(1)?)),
             )
@@ -142,11 +142,11 @@ impl PlanDb {
     }
     pub(super) fn order_clear(&mut self, semantic: bool) -> anyhow::Result<()> {
         self.connection
-            .execute("DELETE FROM ordering WHERE semantic=?1", [semantic])?;
+            .prepare_cached("DELETE FROM ordering WHERE semantic=?1")?.execute( [semantic])?;
         self.connection
-            .execute("DELETE FROM ranks WHERE semantic=?1", [semantic])?;
+            .prepare_cached("DELETE FROM ranks WHERE semantic=?1")?.execute( [semantic])?;
         self.connection
-            .execute("DELETE FROM date_groups WHERE semantic=?1", [semantic])?;
+            .prepare_cached("DELETE FROM date_groups WHERE semantic=?1")?.execute( [semantic])?;
         Ok(())
     }
     pub(super) fn order_date(
@@ -157,16 +157,16 @@ impl PlanDb {
         publication: bool,
     ) -> anyhow::Result<()> {
         self.budget(date.len() + 16)?;
-        self.connection.execute(
-            "INSERT INTO ordering VALUES (?1,?2,?3,x'',?4)",
+        self.connection.prepare_cached(
+            "INSERT INTO ordering VALUES (?1,?2,?3,x'',?4)")?.execute(
             params![semantic, source, date, publication],
         )?;
-        self.connection.execute("INSERT INTO date_groups VALUES (?1,?2,?3) ON CONFLICT(semantic,date) DO UPDATE SET publication=MIN(publication,excluded.publication)",params![semantic,date,publication])?;
+        self.connection.prepare_cached("INSERT INTO date_groups VALUES (?1,?2,?3) ON CONFLICT(semantic,date) DO UPDATE SET publication=MIN(publication,excluded.publication)")?.execute(params![semantic,date,publication])?;
         Ok(())
     }
     pub(super) fn all_publication(&self, semantic: bool, date: &str) -> anyhow::Result<bool> {
-        Ok(self.connection.query_row(
-            "SELECT publication FROM date_groups WHERE semantic=?1 AND date=?2",
+        Ok(self.connection.prepare_cached(
+            "SELECT publication FROM date_groups WHERE semantic=?1 AND date=?2")?.query_row(
             params![semantic, date],
             |row| row.get::<_, bool>(0),
         )?)
@@ -178,8 +178,8 @@ impl PlanDb {
         key: &[u8],
     ) -> anyhow::Result<()> {
         self.budget(key.len() + 8)?;
-        self.connection.execute(
-            "UPDATE ordering SET key=?3 WHERE semantic=?1 AND source=?2",
+        self.connection.prepare_cached(
+            "UPDATE ordering SET key=?3 WHERE semantic=?1 AND source=?2")?.execute(
             params![semantic, source, key],
         )?;
         Ok(())
@@ -189,15 +189,15 @@ impl PlanDb {
         let mut rank = 0_u64;
         loop {
             let next:Option<OrderedRecord> = match &last {
-                None => self.connection.query_row("SELECT date,key,source FROM ordering WHERE semantic=?1 ORDER BY date,key,source LIMIT 1",[semantic], ordered_record).optional()?,
-                Some((date,key,source)) => self.connection.query_row("SELECT date,key,source FROM ordering WHERE semantic=?1 AND (date,key,source)>(?2,?3,?4) ORDER BY date,key,source LIMIT 1",params![semantic,date,key,source],ordered_record).optional()?,
+                None => self.connection.prepare_cached("SELECT date,key,source FROM ordering WHERE semantic=?1 ORDER BY date,key,source LIMIT 1")?.query_row([semantic], ordered_record).optional()?,
+                Some((date,key,source)) => self.connection.prepare_cached("SELECT date,key,source FROM ordering WHERE semantic=?1 AND (date,key,source)>(?2,?3,?4) ORDER BY date,key,source LIMIT 1")?.query_row(params![semantic,date,key,source],ordered_record).optional()?,
             };
             let Some(next) = next else {
                 break;
             };
             self.budget(16)?;
-            self.connection.execute(
-                "INSERT INTO ranks VALUES (?1,?2,?3)",
+            self.connection.prepare_cached(
+                "INSERT INTO ranks VALUES (?1,?2,?3)")?.execute(
                 params![semantic, rank, next.source],
             )?;
             last = Some((next.date.clone(), next.key.clone(), next.source));
@@ -208,8 +208,8 @@ impl PlanDb {
     pub(super) fn source_rank(&self, semantic: bool, source: u32) -> anyhow::Result<Option<u64>> {
         Ok(self
             .connection
-            .query_row(
-                "SELECT rank FROM ranks WHERE semantic=?1 AND source=?2",
+            .prepare_cached(
+                "SELECT rank FROM ranks WHERE semantic=?1 AND source=?2")?.query_row(
                 params![semantic, source],
                 |r| r.get(0),
             )
@@ -218,8 +218,8 @@ impl PlanDb {
     pub(super) fn ranked_source(&self, rank: usize) -> anyhow::Result<Option<u32>> {
         Ok(self
             .connection
-            .query_row(
-                "SELECT source FROM ranks WHERE semantic=1 AND rank=?1",
+            .prepare_cached(
+                "SELECT source FROM ranks WHERE semantic=1 AND rank=?1")?.query_row(
                 [rank as u64],
                 |r| r.get(0),
             )

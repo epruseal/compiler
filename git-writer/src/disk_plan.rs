@@ -301,6 +301,11 @@ const OWN_ADDENDUM: u8 = 8;
 const RULE2_WITHDRAWN: u8 = 16;
 const KNOWN_HASH: u8 = 32;
 
+/// A progress line goes to stderr after this many planned identities (P1) or replayed dated
+/// sources (P3). The test fixtures stay below both counts, so their stderr does not change.
+const PROGRESS_IDENTITIES: usize = 1000;
+const PROGRESS_SOURCES: usize = 10_000;
+
 /// The light row of one source (design P1): the order keys, the checks and the store places.
 #[derive(Default, Serialize, Deserialize)]
 struct SourceRow {
@@ -670,7 +675,12 @@ impl<'a> DiskPlan<'a> {
                 });
             }
             drop(sender);
+            let mut received = 0_usize;
             for result in receiver {
+                received += 1;
+                if received.is_multiple_of(PROGRESS_IDENTITIES) {
+                    eprintln!("P1: {received}/{} identities planned", which.len());
+                }
                 #[cfg(test)]
                 let expected = match &result {
                     Ok(Planned::Done(plan)) => {
@@ -936,10 +946,9 @@ impl<'a> DiskPlan<'a> {
     }
 
     /// The replay body of a source (`DatePlan::replay_body`).
-    fn replay_body(&mut self, source: usize) -> Result<Vec<u8>> {
-        let input: ReplayInput =
-            serde_json::from_slice(&self.store.read(self.row(source)?.input)?)?;
-        let markdown = self.store.read(self.row(source)?.markdown)?;
+    fn replay_body(&mut self, row: &SourceRow) -> Result<Vec<u8>> {
+        let input: ReplayInput = serde_json::from_slice(&self.store.read(row.input)?)?;
+        let markdown = self.store.read(row.markdown)?;
         replay_body_with(markdown, &input.header)
     }
 
@@ -954,27 +963,25 @@ impl<'a> DiskPlan<'a> {
         ))
     }
 
-    /// The sources of a revision copy, in source order.
-    fn revision_sources(&self, revision: u32) -> Result<Vec<u32>> {
-        let identity = self.revision(revision)?.identity;
-        let mut found = Vec::new();
-        for source in &self.identities[identity as usize].sources {
-            if self.row(*source as usize)?.revision == revision {
-                found.push(*source);
-            }
-        }
-        Ok(found)
+    /// The rows of the sources of one identity, in source order. The caller filters them by
+    /// revision copy, so a copy does not read the rows of its identity again.
+    fn identity_rows(&self, identity: u32) -> Result<Vec<(u32, SourceRow)>> {
+        self.identities[identity as usize]
+            .sources
+            .iter()
+            .map(|source| Ok((*source, self.row(*source as usize)?)))
+            .collect()
     }
 
-    /// Reads a revision copy from the store and gives its occurrences their ranks.
-    fn load_revision(&mut self, revision: u32) -> Result<Revision> {
+    /// Reads a revision copy from the store and gives its occurrences their ranks. `rows` are
+    /// the rows of the identity of the copy (`identity_rows`).
+    fn load_revision(&mut self, revision: u32, rows: &[(u32, SourceRow)]) -> Result<Revision> {
         let bytes = self
             .store
             .read(self.revision((revision as usize) as u32)?.record)?;
         // Every number in a revision is an integer, so the JSON round trip keeps the values.
         let mut loaded: Revision = serde_json::from_slice(&bytes)?;
-        for source in self.revision_sources(revision)? {
-            let row = self.row(source as usize)?;
+        for (_, row) in rows.iter().filter(|(_, row)| row.revision == revision) {
             let occurrence = &mut loaded.occurrences[row.occurrence as usize];
             occurrence.promulgation_rank = row.promulgation_rank;
             occurrence.enforcement_rank = row.enforcement_rank;
@@ -1042,11 +1049,12 @@ impl<'a> DiskPlan<'a> {
                 repo.commit_initial_contributor(INITIAL_COMMIT_EPOCH)?;
             }
             for source in 0..self.source_count {
-                if self.row(source)?.status != Status::Undated {
+                let row = self.row(source)?;
+                if row.status != Status::Undated {
                     continue;
                 }
-                let path = self.candidate_path(self.row(source)?.revision)?;
-                let content = self.replay_body(source)?;
+                let path = self.candidate_path(row.revision)?;
+                let content = self.replay_body(&row)?;
                 let (blob, compressed) = precompute_blob(&content);
                 repo.commit_bot_file(
                     &RepoPathBuf::file(&path),
@@ -1090,11 +1098,10 @@ impl<'a> DiskPlan<'a> {
                 let timestamp = GitTimestampKst::from_epoch(epoch(&date)?);
                 let mut changed: BTreeSet<u32> = BTreeSet::new();
                 while let Some(next_source) = self.db.ranked_source(cursor)? {
-                    let source = next_source as usize;
-                    if self.row(source)?.event.as_deref() != Some(date.as_ref()) {
+                    let row = self.row(next_source as usize)?;
+                    if row.event.as_deref() != Some(date.as_ref()) {
                         break;
                     }
-                    let row = self.row(source)?;
                     let identity = row.identity;
                     changed.insert(rank_of[identity as usize]);
                     let unresolved = row.status == Status::Unresolved;
@@ -1108,7 +1115,7 @@ impl<'a> DiskPlan<'a> {
                         &input.name,
                         &self.identities[identity as usize].name,
                         &self.revision((revision as usize) as u32)?.revision,
-                        status_text(self.row(source)?.status),
+                        status_text(row.status),
                         &input.reason,
                         &date,
                     );
@@ -1125,7 +1132,7 @@ impl<'a> DiskPlan<'a> {
                         } else {
                             canonical
                         };
-                        let content = self.replay_body(source)?;
+                        let content = self.replay_body(&row)?;
                         let deletions = if unresolved {
                             Vec::new()
                         } else {
@@ -1147,6 +1154,9 @@ impl<'a> DiskPlan<'a> {
                         self.record_body(&path, &content, blob, repo.head_commit().unwrap())?;
                     }
                     cursor += 1;
+                    if cursor.is_multiple_of(PROGRESS_SOURCES) {
+                        eprintln!("P3: {cursor} dated sources replayed");
+                    }
                 }
                 let files: Vec<u32> = changed
                     .iter()
@@ -1205,9 +1215,10 @@ impl<'a> DiskPlan<'a> {
         let mut files = Vec::with_capacity(identities.len());
         for identity in identities {
             let revisions = self.identities[*identity as usize].revisions.clone();
+            let rows = self.identity_rows(*identity)?;
             let mut fragments = Vec::with_capacity(revisions.len());
             for revision in revisions {
-                fragments.push(self.revision_fragment(revision, date, cache)?);
+                fragments.push(self.revision_fragment(revision, &rows, date, cache)?);
             }
             let name = self.identities[*identity as usize].name.clone();
             let bytes = identity_file_with(
@@ -1228,10 +1239,12 @@ impl<'a> DiskPlan<'a> {
         repo.commit_bot_blobs(&files, message, time)
     }
 
-    /// `DatePlan::revision_fragment` over the rows and the store.
+    /// `DatePlan::revision_fragment` over the rows and the store. `rows` are the rows of the
+    /// identity of the copy (`identity_rows`).
     fn revision_fragment(
         &mut self,
         revision: u32,
+        rows: &[(u32, SourceRow)],
         date: Option<&str>,
         cache: &mut FragmentCache,
     ) -> Result<Option<Vec<u8>>> {
@@ -1239,11 +1252,11 @@ impl<'a> DiskPlan<'a> {
             row.status == Status::Undated
                 || date.is_some_and(|date| row.event.as_deref().is_some_and(|event| event <= date))
         };
-        let sources = self.revision_sources(revision)?;
-        let kept: Vec<bool> = sources
+        let kept: Vec<bool> = rows
             .iter()
-            .map(|source| self.row(*source as usize).map(|row| retained(&row)))
-            .collect::<Result<_>>()?;
+            .filter(|(_, row)| row.revision == revision)
+            .map(|(_, row)| retained(row))
+            .collect();
         let count = kept.iter().filter(|keep| **keep).count();
         if count == 0 {
             return Ok(None);
@@ -1251,19 +1264,24 @@ impl<'a> DiskPlan<'a> {
         if let Some(fragment) = cache.get(revision, count) {
             return Ok(Some(fragment));
         }
-        let mut loaded = self.load_revision(revision)?;
+        let mut loaded = self.load_revision(revision, rows)?;
         let mut kept = kept.into_iter();
         loaded.occurrences.retain(|_| kept.next().unwrap_or(false));
         DatePlan::summarize(&mut loaded);
-        let first = self.revision((revision as usize) as u32)?.first_source as usize;
-        let hash = match self.revision((revision as usize) as u32)?.body_hash {
+        let mut copy = self.revision(revision)?;
+        let first = copy.first_source;
+        let first = &rows
+            .iter()
+            .find(|(source, _)| *source == first)
+            .ok_or_else(|| anyhow::anyhow!("source {first} is not a source of its identity"))?
+            .1;
+        let hash = match copy.body_hash {
             Some(hash) => hash,
             None => {
                 let content = self.replay_body(first)?;
                 let hash: [u8; 32] = Sha256::digest(&content).into();
-                let mut row = self.revision(revision)?;
-                row.body_hash = Some(hash);
-                self.put_revision(revision, &row)?;
+                copy.body_hash = Some(hash);
+                self.put_revision(revision, &copy)?;
                 hash
             }
         };
@@ -1363,17 +1381,22 @@ impl<'a> DiskPlan<'a> {
         let mut report_failure = None;
         let mut references: Vec<Loc> = Vec::new();
         for revision in 0..self.revision_count as u32 {
-            let first = self.revision((revision as usize) as u32)?.first_source as usize;
+            let copy = self.revision(revision)?;
+            let first = copy.first_source as usize;
             if failure.as_ref().is_some_and(|(at, _)| first >= *at) {
                 break;
             }
-            let mut loaded = self.load_revision(revision)?;
-            for source in self.revision_sources(revision)? {
-                let source = source as usize;
+            let rows = self.identity_rows(copy.identity)?;
+            let mut loaded = self.load_revision(revision, &rows)?;
+            for (source, row) in &rows {
+                if row.revision != revision {
+                    continue;
+                }
+                let source = *source as usize;
                 if failure.as_ref().is_some_and(|(at, _)| source >= *at) {
                     break;
                 }
-                if let Err(error) = self.source_body(source, revision, &mut loaded) {
+                if let Err(error) = self.source_body(row, &mut loaded) {
                     failure = Some((source, error));
                     break;
                 }
@@ -1468,22 +1491,20 @@ impl<'a> DiskPlan<'a> {
 
     /// Gives a revision copy the body of one of its sources, or rejects a body that differs from
     /// the body of an earlier copy source (the source loop of `DatePlan::prepare_publication`).
-    fn source_body(&mut self, source: usize, revision: u32, loaded: &mut Revision) -> Result<()> {
-        let content = self.replay_body(source)?;
+    fn source_body(&mut self, row: &SourceRow, loaded: &mut Revision) -> Result<()> {
+        let revision = row.revision;
+        let content = self.replay_body(row)?;
         let hash: [u8; 32] = Sha256::digest(&content).into();
-        let path_key = if matches!(
-            self.row(source)?.status,
-            Status::Unresolved | Status::Undated
-        ) {
+        let path_key = if matches!(row.status, Status::Unresolved | Status::Undated) {
             self.candidate_path(revision)?
         } else {
-            self.row(source)?.canonical_path.to_string()
+            row.canonical_path.to_string()
         };
         let body = match self.git_body(&path_key, &hash)? {
             Some(body) => body,
             None => {
                 ensure!(
-                    !(self.row(source)?.flags & KNOWN_HASH != 0 && content.is_empty()),
+                    !(row.flags & KNOWN_HASH != 0 && content.is_empty()),
                     "the body of revision {} was not committed and its text was not kept",
                     self.revision((revision as usize) as u32)?.revision
                 );
