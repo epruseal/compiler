@@ -220,3 +220,81 @@ fn damaged_attachment_cache_is_a_build_error() {
     assert!(stderr.contains("invalid attachment JSON"), "{stderr}");
     assert!(stderr.contains("convert.json"), "{stderr}");
 }
+
+/// `--validate` renders the entries with the store, so a damaged cache fails it.
+#[test]
+fn validate_checks_the_attachment_cache() {
+    let fixture = fixture();
+    let validate = |name: &str| {
+        compile(
+            &fixture.cache,
+            &fixture.temp.path().join(name),
+            &[
+                "--validate".as_ref(),
+                "--attachments-dir".as_ref(),
+                fixture.attachments.as_os_str(),
+            ],
+        )
+    };
+    let result = validate("sound");
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    let key_dir = fixture.attachments.join("006").join(STALE);
+    fs::write(key_dir.join("convert.json"), "[]").unwrap();
+    let result = validate("damaged");
+    assert_eq!(result.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&result.stderr).contains("convert.json"));
+}
+
+fn git(bare: &Path, args: &[&str]) -> String {
+    let output = Command::new("git")
+        .arg("--git-dir")
+        .arg(bare)
+        .args(args)
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "git {args:?}");
+    String::from_utf8(output.stdout).unwrap()
+}
+
+/// The full bare build renders both the history entry and the current snapshot with the store.
+/// The snapshot then equals the history body, so no current-tree commit follows.
+#[test]
+fn bare_build_and_current_snapshot_render_attachments() {
+    let fixture = fixture();
+    fs::write(
+        fixture.cache.join("current_snapshot.json"),
+        serde_json::json!({"schema_version": 1, "observed_on": "2026-10-09", "rules": {"ABC": "123"}})
+            .to_string(),
+    )
+    .unwrap();
+    let expected = default_markdown(&fixture, true);
+    let bare = fixture.temp.path().join("full.git");
+    let result = compile(
+        &fixture.cache,
+        &bare,
+        &[
+            "--attachments-dir".as_ref(),
+            fixture.attachments.as_os_str(),
+        ],
+    );
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    let files = git(&bare, &["ls-tree", "-r", "-z", "--name-only", "HEAD"]);
+    let files: Vec<_> = files
+        .split_terminator('\0')
+        .filter(|path| *path != "README.md")
+        .collect();
+    assert_eq!(files.len(), 1, "{files:?}");
+    let head = git(&bare, &["show", &format!("HEAD:{}", files[0])]);
+    assert_eq!(head, expected);
+    assert!(head.ends_with(EXPECTED_SECTION));
+    let subjects = git(&bare, &["log", "--format=%s"]);
+    assert!(!subjects.contains("현행 트리 생성"), "{subjects}");
+}
