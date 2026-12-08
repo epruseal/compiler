@@ -1,6 +1,7 @@
 use std::sync::OnceLock;
 
 use anyhow::{Result, bail};
+use git_writer::attachments::{self, AttachmentStore, Resolution};
 use git_writer::date_index::Occurrence;
 use git_writer::escape_accidental_markdown_links;
 use regex::Regex;
@@ -266,17 +267,33 @@ pub fn build_commit_message(metadata: &LawMetadata, mst: &str) -> Result<String>
     Ok(lines.join("\n"))
 }
 
-/// Renders one parsed law document into the repository Markdown format.
+/// Renders one parsed law document without the attachment cache.
+#[cfg(test)]
 pub fn law_to_markdown(detail: &LawDetail) -> Result<Vec<u8>> {
+    law_to_markdown_with(detail, None)
+}
+
+/// Renders one parsed law document into the repository Markdown format.
+///
+/// With an attachment store, the 별표 entries get the cache state and converted attachments
+/// are appended (pipeline#13).
+pub fn law_to_markdown_with(
+    detail: &LawDetail,
+    attachments: Option<&AttachmentStore>,
+) -> Result<Vec<u8>> {
     //
     // Render YAML from the same metadata fields the Python pipeline emits.
     //
     let prepared = prepare_metadata(&detail.metadata)?;
-    render_law(detail, prepared, None)
+    render_law(detail, prepared, None, attachments)
 }
 
 /// Renders a source body with final dates from the approved resolver.
-pub fn law_to_date_markdown(detail: &LawDetail, dates: &Occurrence) -> Result<Vec<u8>> {
+pub fn law_to_date_markdown(
+    detail: &LawDetail,
+    dates: &Occurrence,
+    attachments: Option<&AttachmentStore>,
+) -> Result<Vec<u8>> {
     let prepared = prepare_metadata_with_dates(
         &detail.metadata,
         dates.promulgation_date.clone(),
@@ -294,7 +311,7 @@ pub fn law_to_date_markdown(detail: &LawDetail, dates: &Occurrence) -> Result<Ve
             .map(|date| date.replace('-', ""))
             .as_deref()
             == Some(detail.metadata.enforcement_date.as_str());
-    render_law(detail, prepared, (!unchanged).then_some(dates))
+    render_law(detail, prepared, (!unchanged).then_some(dates), attachments)
 }
 
 /// Shares article and attachment output between the two metadata boundaries.
@@ -302,7 +319,15 @@ fn render_law(
     detail: &LawDetail,
     prepared: PreparedMetadata,
     dates: Option<&Occurrence>,
+    attachments: Option<&AttachmentStore>,
 ) -> Result<Vec<u8>> {
+    let resolutions = attachments::resolve_all(
+        attachments,
+        detail
+            .attachments
+            .iter()
+            .map(|attachment| (attachment.file_link.as_str(), attachment.pdf_link.as_str())),
+    )?;
     let frontmatter = {
         Frontmatter {
             title: prepared.normalized_name.clone(),
@@ -320,7 +345,13 @@ fn render_law(
             attachments: detail
                 .attachments
                 .iter()
-                .map(AttachmentFrontmatter::from)
+                .enumerate()
+                .map(|(index, attachment)| {
+                    AttachmentFrontmatter::new(
+                        attachment,
+                        resolutions.as_ref().map(|found| &found[index]),
+                    )
+                })
                 .collect(),
             original_title: (prepared.normalized_name != prepared.raw_name)
                 .then_some(prepared.raw_name.clone()),
@@ -553,7 +584,21 @@ fn render_law(
     }
 
     let body = body_parts.join("\n");
-    Ok(format!("---\n{yaml}---\n\n{body}\n").into_bytes())
+    let markdown = format!("---\n{yaml}---\n\n{body}\n");
+    let converted = detail
+        .attachments
+        .iter()
+        .zip(resolutions.iter().flatten())
+        .filter_map(|(attachment, resolution)| {
+            let text = resolution.converted.as_deref()?;
+            let heading = attachments::heading_line(
+                &attachment.title,
+                &attachment.kind,
+                &attachment.bylaw_no,
+            );
+            Some((heading, text))
+        });
+    Ok(attachments::append_section(markdown, converted).into_bytes())
 }
 
 /// Collapses repeated spaces and tabs for rendered list items.
@@ -634,10 +679,37 @@ struct AttachmentFrontmatter {
     /// PDF download link.
     #[serde(rename = "PDF링크", skip_serializing_if = "String::is_empty")]
     pdf_link: String,
+    /// Attachment cache key (pipeline#13). The keys below are absent without the cache.
+    #[serde(rename = "원문키", skip_serializing_if = "Option::is_none")]
+    source_key: Option<String>,
+    /// Fetch state of the original.
+    #[serde(rename = "원문상태", skip_serializing_if = "Option::is_none")]
+    source_status: Option<&'static str>,
+    /// SHA-256 of the fetched original.
+    #[serde(rename = "원문sha256", skip_serializing_if = "Option::is_none")]
+    source_sha256: Option<String>,
+    /// Byte size of the fetched original, as an unquoted integer.
+    #[serde(rename = "원문크기", skip_serializing_if = "Option::is_none")]
+    source_size: Option<u64>,
+    /// Signature format of the fetched original.
+    #[serde(rename = "원문형식", skip_serializing_if = "Option::is_none")]
+    source_format: Option<String>,
+    /// Reason code of a failed fetch.
+    #[serde(rename = "원문실패사유", skip_serializing_if = "Option::is_none")]
+    source_reason: Option<String>,
+    /// Conversion state of the original.
+    #[serde(rename = "변환상태", skip_serializing_if = "Option::is_none")]
+    convert_status: Option<&'static str>,
+    /// Reason code of a failed conversion.
+    #[serde(rename = "변환실패사유", skip_serializing_if = "Option::is_none")]
+    convert_reason: Option<String>,
 }
 
-impl From<&Attachment> for AttachmentFrontmatter {
-    fn from(attachment: &Attachment) -> Self {
+impl AttachmentFrontmatter {
+    /// The frontmatter entry of one attachment with its cache state, if any.
+    fn new(attachment: &Attachment, resolution: Option<&Resolution>) -> Self {
+        let empty = Resolution::default();
+        let resolution = resolution.unwrap_or(&empty);
         Self {
             bylaw_no: attachment.bylaw_no.clone(),
             branch_no: attachment.branch_no.clone(),
@@ -645,6 +717,14 @@ impl From<&Attachment> for AttachmentFrontmatter {
             title: attachment.title.clone(),
             file_link: attachment.file_link.clone(),
             pdf_link: attachment.pdf_link.clone(),
+            source_key: resolution.key.clone(),
+            source_status: resolution.source_status,
+            source_sha256: resolution.source_sha256.clone(),
+            source_size: resolution.source_size,
+            source_format: resolution.source_format.clone(),
+            source_reason: resolution.source_reason.clone(),
+            convert_status: resolution.convert_status,
+            convert_reason: resolution.convert_reason.clone(),
         }
     }
 }
