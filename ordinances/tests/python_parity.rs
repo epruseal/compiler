@@ -3,6 +3,9 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
+#[path = "../../git-writer/tests/fixtures/attachment_cache.rs"]
+mod attachment_cache;
+
 const SAMPLE_XML: &str = r#"<자치법규>
   <자치법규ID>2000111</자치법규ID>
   <자치법규일련번호>12345</자치법규일련번호>
@@ -637,5 +640,138 @@ print(json.dumps({str(p.relative_to(repo)): p.read_text() for p in repo.rglob('�
     );
     for (path, markdown) in expected {
         assert_eq!(fs::read_to_string(rust_tree.join(path)).unwrap(), markdown);
+    }
+}
+
+/// Renders one ordinance with the Python converter and attachment rendering on (pipeline#13).
+fn python_reference_with_attachments(xml: &str, attachments: &Path) -> (String, String) {
+    let pipeline = pipeline_dir().expect("legalize-pipeline checkout is required");
+    let script = r#"
+import sys
+from core import attachments
+from ordinances import converter
+attachments.configure_rendering(sys.argv[1])
+path, markdown = converter.xml_to_markdown(sys.stdin.read())
+sys.stdout.write(path + "\n===MARKDOWN===\n" + markdown)
+"#;
+    let output = Command::new(std::env::var("PYTHON").unwrap_or_else(|_| "python".to_string()))
+        .arg("-c")
+        .arg(script)
+        .arg(attachments)
+        .env("PYTHONPATH", &pipeline)
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .and_then(|mut child| {
+            use std::io::Write;
+            child.stdin.as_mut().unwrap().write_all(xml.as_bytes())?;
+            child.wait_with_output()
+        })
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let stdout = String::from_utf8(output.stdout).unwrap();
+    let (path, markdown) = stdout.split_once("\n===MARKDOWN===\n").unwrap();
+    (path.to_string(), markdown.to_string())
+}
+
+/// The 별표 units of the attachment fixture in the ordinance layout.
+fn ordinance_attachment_units() -> String {
+    use attachment_cache::*;
+    let unit = |number: &str, kind: &str, title: &str, link: &str| {
+        format!(
+            "<별표단위><별표번호>{number}</별표번호><별표가지번호>00</별표가지번호><별표구분>{kind}</별표구분><별표제목><![CDATA[{title}]]></별표제목><별표첨부파일구분>hwp</별표첨부파일구분><별표첨부파일명><![CDATA[{link}]]></별표첨부파일명></별표단위>"
+        )
+    };
+    let long = "연구직 및 지도직공무원 경력경쟁임용과 전직을 위한 자격증 구분 및 전직시험이 면제되는 자격증 구분표";
+    [
+        unit("0001", "별표", long, &link(CONVERTED)),
+        unit("0002", "별표", "실패", &link(CONVERT_FAILED)),
+        unit("0003", "서식", "미변환", &link(UNCONVERTED)),
+        unit("0004", "별표", "수집 실패", &link(FETCH_FAILED)),
+        unit("0005", "별표", "미수집", &link(NOT_FETCHED)),
+        unit("0006", "별표", "낡은 변환", &link(STALE)),
+        unit("0007", "별표", "링크 오류", LINK_ERROR),
+        unit("0008", "서식", "", &link(CONVERTED_SECOND)),
+    ]
+    .concat()
+}
+
+/// With attachments the frontmatter keys and the `## 첨부` section match Python, also on the
+/// source-error path.
+#[test]
+fn attachment_rendering_matches_python_pipeline_converter() {
+    let Some(pipeline) = pipeline_dir() else {
+        eprintln!("skipping Python parity test: legalize-pipeline checkout not found");
+        return;
+    };
+    assert!(
+        pipeline.join("core/attachments.py").is_file(),
+        "legalize-pipeline checkout has no core/attachments.py: {}",
+        pipeline.display()
+    );
+    let temp = tempfile::tempdir().unwrap();
+    let attachments = temp.path().join("attachments");
+    attachment_cache::write_attachment_cache(&attachments);
+    let start = SAMPLE_XML.find("<별표>").unwrap() + "<별표>".len();
+    let end = SAMPLE_XML.find("</별표>").unwrap();
+    let regular = format!(
+        "{}{}{}",
+        &SAMPLE_XML[..start],
+        ordinance_attachment_units(),
+        &SAMPLE_XML[end..]
+    );
+    let duplicate =
+        "<조><조문번호>000100</조문번호><조문여부>Y</조문여부><조내용>제1조 중복</조내용></조>";
+    let source_errors = regular.replace("</자치법규>", &format!("{duplicate}</자치법규>"));
+
+    for (name, xml) in [("regular", regular), ("source-errors", source_errors)] {
+        let (path, expected) = python_reference_with_attachments(&xml, &attachments);
+        assert!(expected.contains("\n## 첨부\n"), "{name}: {expected}");
+        assert_eq!(
+            name == "source-errors",
+            expected.contains("원문오류:"),
+            "{name}"
+        );
+        let cache = temp.path().join(format!("{name}-cache"));
+        fs::create_dir(&cache).unwrap();
+        fs::write(cache.join("12345.xml"), &xml).unwrap();
+        for mode in ["--tree", "bare"] {
+            let output = temp.path().join(format!("{name}-{mode}"));
+            let mut command = Command::new(env!("CARGO_BIN_EXE_ordinance-kr-compiler"));
+            command
+                .arg(&cache)
+                .arg("-o")
+                .arg(&output)
+                .arg("--attachments-dir")
+                .arg(&attachments);
+            if mode == "--tree" {
+                command.arg(mode);
+            }
+            let result = command.output().unwrap();
+            assert!(
+                result.status.success(),
+                "{}",
+                String::from_utf8_lossy(&result.stderr)
+            );
+            let actual = if mode == "--tree" {
+                fs::read_to_string(output.join(&path)).unwrap()
+            } else {
+                let blob = Command::new("git")
+                    .arg("--git-dir")
+                    .arg(&output)
+                    .arg("show")
+                    .arg(format!("HEAD:{path}"))
+                    .output()
+                    .unwrap();
+                assert!(blob.status.success());
+                String::from_utf8(blob.stdout).unwrap()
+            };
+            assert_eq!(actual, expected, "{name} {mode}");
+        }
     }
 }

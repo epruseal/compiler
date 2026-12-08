@@ -6,6 +6,7 @@ use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
 use clap::Parser;
+use git_writer::attachments::{AttachmentStore, FieldValue, Resolution};
 use git_writer::date_index::{
     DatePlan, EnforcementBuild, ListedSource, PATH_REVISION_PREFIX, RunRecord, SourceRevision,
     build_enforcement, repeal_and_enact_is_repeal, sha256, without_nul,
@@ -65,6 +66,11 @@ struct Cli {
     /// source. Other modes refuse it.
     #[arg(long)]
     llm_ledger: Option<PathBuf>,
+    /// Attachment cache of pipeline#13. With it, 별표 entries get the cache state and converted
+    /// attachments are appended to the body. The compiler reads only `meta.json`,
+    /// `convert.json` and `converted.md` there.
+    #[arg(long)]
+    attachments_dir: Option<PathBuf>,
 }
 
 /// Minimal build manifest shared by non-law compilers.
@@ -166,6 +172,12 @@ fn run(cli: Cli) -> Result<()> {
     if cli.llm_ledger.is_some() && cli.commit_date_basis != CommitDateBasis::Enforcement {
         anyhow::bail!("--llm-ledger requires --commit-date-basis enforcement");
     }
+    let attachments = cli
+        .attachments_dir
+        .as_deref()
+        .map(AttachmentStore::open)
+        .transpose()?;
+    let attachments = attachments.as_ref();
     if cli.commit_date_basis == CommitDateBasis::Enforcement {
         let manifest = cli
             .manifest
@@ -176,7 +188,7 @@ fn run(cli: Cli) -> Result<()> {
         }
         if !cli.validate {
             let mut record = RunRecord::default();
-            let result = compile_enforcement(&cli, manifest, &mut record);
+            let result = compile_enforcement(&cli, manifest, &mut record, attachments);
             record.emit();
             return result;
         }
@@ -193,7 +205,7 @@ fn run(cli: Cli) -> Result<()> {
         let mut dates = DatePlan::from_sources_checked(
             "ordinances",
             true,
-            || date_sources(&cli.cache_dir, cli.limit),
+            || date_sources_with(&cli.cache_dir, cli.limit, attachments),
             false,
             ledger.as_ref(),
         )?;
@@ -220,7 +232,12 @@ fn run(cli: Cli) -> Result<()> {
         );
     }
     if cli.validate {
-        validate_cache(&cli.cache_dir, cli.limit, cli.manifest.as_deref())
+        validate_cache(
+            &cli.cache_dir,
+            cli.limit,
+            cli.manifest.as_deref(),
+            attachments,
+        )
     } else if cli.tree {
         if let Some(path) = &cli.manifest {
             anyhow::bail!(
@@ -228,12 +245,12 @@ fn run(cli: Cli) -> Result<()> {
                 path.display()
             );
         }
-        let entries = render_ordinance_entries(&cli.cache_dir, cli.limit)?;
+        let entries = render_ordinance_entries(&cli.cache_dir, cli.limit, attachments)?;
         let destination = DatePlan::check_destination(&cli.output, None, false)?;
         let dates = DatePlan::from_sources_checked(
             "ordinances",
             false,
-            || date_sources(&cli.cache_dir, cli.limit),
+            || date_sources_with(&cli.cache_dir, cli.limit, attachments),
             false,
             None,
         )?;
@@ -252,6 +269,7 @@ fn run(cli: Cli) -> Result<()> {
             &cli.output,
             cli.limit,
             cli.manifest.as_deref(),
+            attachments,
         )
     }
 }
@@ -259,7 +277,7 @@ fn run(cli: Cli) -> Result<()> {
 /// Compile XML directly into a bare Git repository.
 #[cfg(test)]
 fn compile_bare_repo(cache_dir: &Path, output: &Path, limit: Option<usize>) -> Result<()> {
-    compile_bare_repo_with_manifest(cache_dir, output, limit, None)
+    compile_bare_repo_with_manifest(cache_dir, output, limit, None, None)
 }
 
 /// Compile XML directly into a bare Git repository, optionally writing a manifest.
@@ -268,8 +286,9 @@ fn compile_bare_repo_with_manifest(
     output: &Path,
     limit: Option<usize>,
     manifest: Option<&Path>,
+    attachments: Option<&AttachmentStore>,
 ) -> Result<()> {
-    let entries = render_ordinance_entries(cache_dir, limit)?;
+    let entries = render_ordinance_entries(cache_dir, limit, attachments)?;
     if entries.is_empty() {
         anyhow::bail!(
             "no valid ordinance XML files found under {}",
@@ -280,7 +299,7 @@ fn compile_bare_repo_with_manifest(
     let mut dates = DatePlan::from_sources_checked(
         "ordinances",
         false,
-        || date_sources(cache_dir, limit),
+        || date_sources_with(cache_dir, limit, attachments),
         false,
         None,
     )?;
@@ -465,7 +484,18 @@ struct ReaderSource {
 }
 
 impl ReaderSource {
+    /// `read_with` without the attachment cache.
+    #[cfg(test)]
     fn read(&self, cache: &Path) -> Result<SourceRevision> {
+        self.read_with(cache, None)
+    }
+
+    /// Rereads the source and renders its body.
+    fn read_with(
+        &self,
+        cache: &Path,
+        attachments: Option<&AttachmentStore>,
+    ) -> Result<SourceRevision> {
         let key = self
             .path
             .file_stem()
@@ -494,7 +524,7 @@ impl ReaderSource {
             enforcement: ordinance.effective_date_raw.clone(),
             amendment: ordinance.amendment.clone(),
             repeal,
-            markdown: render_markdown(&ordinance).into_bytes(),
+            markdown: render_markdown_with(&ordinance, attachments)?.into_bytes(),
             xml,
             secondary_name: String::new(),
             secondary_number: 0,
@@ -632,7 +662,12 @@ fn list_date_sources(cache: &Path, limit: Option<usize>) -> Result<Vec<ReaderSou
         .collect())
 }
 
-fn compile_enforcement(cli: &Cli, manifest: &Path, record: &mut RunRecord) -> Result<()> {
+fn compile_enforcement(
+    cli: &Cli,
+    manifest: &Path,
+    record: &mut RunRecord,
+    attachments: Option<&AttachmentStore>,
+) -> Result<()> {
     DatePlan::check_destination(&cli.output, Some(manifest), true)?;
     let ledger = cli
         .llm_ledger
@@ -649,7 +684,11 @@ fn compile_enforcement(cli: &Cli, manifest: &Path, record: &mut RunRecord) -> Re
         })
         .collect();
     let cache = cli.cache_dir.clone();
-    let read = move |number: usize| sources[number].read(&cache).map(|source| (source, None));
+    let read = move |number: usize| {
+        sources[number]
+            .read_with(&cache, attachments)
+            .map(|source| (source, None))
+    };
     build_enforcement(
         EnforcementBuild {
             dataset: "ordinances",
@@ -668,10 +707,20 @@ fn compile_enforcement(cli: &Cli, manifest: &Path, record: &mut RunRecord) -> Re
     )
 }
 
+/// `date_sources_with` without the attachment cache.
+#[cfg(test)]
 fn date_sources(
     cache: &Path,
     limit: Option<usize>,
 ) -> Result<impl Iterator<Item = Result<SourceRevision>> + use<'_>> {
+    date_sources_with(cache, limit, None)
+}
+
+fn date_sources_with<'a>(
+    cache: &'a Path,
+    limit: Option<usize>,
+    attachments: Option<&'a AttachmentStore>,
+) -> Result<impl Iterator<Item = Result<SourceRevision>> + use<'a>> {
     let mut files = read_xml_files(cache)?;
     if let Some(limit) = limit {
         files.truncate(limit);
@@ -793,7 +842,7 @@ fn date_sources(
                 enforcement: ordinance.effective_date_raw.clone(),
                 amendment: ordinance.amendment.clone(),
                 repeal,
-                markdown: render_markdown(&ordinance).into_bytes(),
+                markdown: render_markdown_with(&ordinance, attachments)?.into_bytes(),
                 secondary_name: String::new(),
                 secondary_number: 0,
                 serial: ordinance.serial.parse().unwrap_or(u64::MAX),
@@ -804,9 +853,14 @@ fn date_sources(
 }
 
 /// Scans input cache and emits a JSON validation report without writing output.
-fn validate_cache(cache_dir: &Path, limit: Option<usize>, manifest: Option<&Path>) -> Result<()> {
+fn validate_cache(
+    cache_dir: &Path,
+    limit: Option<usize>,
+    manifest: Option<&Path>,
+    attachments: Option<&AttachmentStore>,
+) -> Result<()> {
     let total_xml = read_xml_files(cache_dir)?.len();
-    let entries = render_ordinance_entries(cache_dir, limit)?;
+    let entries = render_ordinance_entries(cache_dir, limit, attachments)?;
     let report = ValidationReport {
         schema_version: 1,
         total_xml,
@@ -871,7 +925,11 @@ fn load_ordinance(path: &Path, fallback: &str) -> Result<(Vec<u8>, Ordinance)> {
     Ok((raw, parsed))
 }
 
-fn render_ordinance_entries(cache_dir: &Path, limit: Option<usize>) -> Result<Vec<ImportEntry>> {
+fn render_ordinance_entries(
+    cache_dir: &Path,
+    limit: Option<usize>,
+    attachments: Option<&AttachmentStore>,
+) -> Result<Vec<ImportEntry>> {
     let mut files = read_xml_files(cache_dir)?;
     if let Some(limit) = limit {
         files.truncate(limit);
@@ -941,7 +999,7 @@ fn render_ordinance_entries(cache_dir: &Path, limit: Option<usize>) -> Result<Ve
             previous_path: None,
             identity: ordinance.id.clone(),
             delete_only: ordinance.is_repeal(),
-            content: render_markdown(&ordinance).into_bytes(),
+            content: render_markdown_with(&ordinance, attachments)?.into_bytes(),
             message: ordinance_commit_message(&ordinance),
             timestamp: commit_timestamp(&ordinance.prom_date_raw)?,
             sort_date: compact_sort_date(&ordinance.prom_date_raw),
@@ -1048,7 +1106,7 @@ fn commit_timestamp(raw: &str) -> Result<i64> {
 /// Compile every XML file under `cache_dir`.
 #[cfg(test)]
 fn compile_dir(cache_dir: &Path, output: &Path, limit: Option<usize>) -> Result<()> {
-    write_tree(&render_ordinance_entries(cache_dir, limit)?, output)
+    write_tree(&render_ordinance_entries(cache_dir, limit, None)?, output)
 }
 
 /// Writes already rendered entries as a Markdown tree.
@@ -1937,12 +1995,16 @@ fn public_source_url(ordinance: &Ordinance) -> String {
     }
 }
 
-fn render_attachments_yaml(attachments: &[Attachment]) -> String {
+/// Renders `첨부파일`. With resolutions, each entry gets the attachment cache state.
+fn render_attachments_yaml(
+    attachments: &[Attachment],
+    resolutions: Option<&[Resolution]>,
+) -> String {
     if attachments.is_empty() {
         return "첨부파일: []\n".to_string();
     }
     let mut out = String::from("첨부파일:\n");
-    for attachment in attachments {
+    for (index, attachment) in attachments.iter().enumerate() {
         out.push_str(&format!(
             "  - 별표번호: {}\n    별표가지번호: {}\n    별표구분: {}\n",
             yaml_string(&attachment.bylaw_no),
@@ -1959,6 +2021,16 @@ fn render_attachments_yaml(attachments: &[Attachment]) -> String {
             yaml_string(&attachment.file_type),
             yaml_string(&attachment.file_link),
         ));
+        for (name, value) in resolutions.map_or_else(Vec::new, |found| found[index].fields()) {
+            match value {
+                FieldValue::Text(text) => out.push_str(&yaml_wrapped_mapping_value(
+                    &format!("    {name}: "),
+                    "      ",
+                    text,
+                )),
+                FieldValue::Integer(number) => out.push_str(&format!("    {name}: {number}\n")),
+            }
+        }
     }
     out
 }
@@ -1984,8 +2056,45 @@ fn yaml_wrapped_mapping_value(prefix: &str, continuation: &str, value: &str) -> 
     out
 }
 
-/// Render Markdown.
+/// Renders Markdown without the attachment cache.
+#[cfg(test)]
 fn render_markdown(ordinance: &Ordinance) -> String {
+    render_markdown_resolved(ordinance, None)
+}
+
+/// Renders Markdown. With an attachment store, the 별표 entries get the cache state and
+/// converted attachments are appended, also after the source-error body (pipeline#13).
+fn render_markdown_with(
+    ordinance: &Ordinance,
+    attachments: Option<&AttachmentStore>,
+) -> Result<String> {
+    // An ordinance has no PDF link, so the file link is the only candidate.
+    let resolutions = git_writer::attachments::resolve_all(
+        attachments,
+        ordinance
+            .attachments
+            .iter()
+            .map(|attachment| (attachment.file_link.as_str(), "")),
+    )?;
+    let markdown = render_markdown_resolved(ordinance, resolutions.as_deref());
+    let converted = ordinance
+        .attachments
+        .iter()
+        .zip(resolutions.iter().flatten())
+        .filter_map(|(attachment, resolution)| {
+            let text = resolution.converted.as_deref()?;
+            let heading = git_writer::attachments::heading_line(
+                &attachment.title,
+                &attachment.kind,
+                &attachment.bylaw_no,
+            );
+            Some((heading, text))
+        });
+    Ok(git_writer::attachments::append_section(markdown, converted))
+}
+
+/// Renders Markdown with the resolved attachment states, if any.
+fn render_markdown_resolved(ordinance: &Ordinance, resolutions: Option<&[Resolution]>) -> String {
     let (gwangyeok, gicho) = split_jurisdiction(&ordinance.jurisdiction)
         .unwrap_or_else(|_| ("_미상".to_string(), safe_path_part(&ordinance.jurisdiction)));
     let articles = render_articles(&ordinance.articles);
@@ -2021,7 +2130,7 @@ fn render_markdown(ordinance: &Ordinance) -> String {
     } else {
         "api-text"
     };
-    let attachments_yaml = render_attachments_yaml(&ordinance.attachments);
+    let attachments_yaml = render_attachments_yaml(&ordinance.attachments, resolutions);
     let (promulgation_date, promulgation_date_clamped) =
         promulgation_date(&ordinance.prom_date_raw);
     let mut frontmatter = String::from("---\n");
