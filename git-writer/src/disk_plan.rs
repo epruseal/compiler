@@ -112,9 +112,25 @@ fn build_enforcement_with(
     let path = plan_store_path(build.output)?;
     let store = PlanStore::create(path.clone(), hook)?;
     record.plan_store = Some(path.clone());
-    let mut plan = DiskPlan::new(&build, store)?;
+    let mut plan = match DiskPlan::new(&build, store) {
+        Ok(plan) => plan,
+        Err((error, store)) => return finish(Err(error), store, None, record),
+    };
     let result = plan.run(build, read, record);
-    let observed = fs::read_dir(&plan.store.path).and_then(|entries| {
+    let DiskPlan { store, db, .. } = plan;
+    finish(result, store, Some(db), record)
+}
+
+/// Ends a build: observes the final size of the plan store, closes the database and removes
+/// the store. A cleanup error keeps the path that is left in the error context.
+fn finish(
+    result: Result<()>,
+    mut store: PlanStore<'_>,
+    db: Option<plan_db::PlanDb>,
+    record: &mut RunRecord,
+) -> Result<()> {
+    let path = store.path.clone();
+    let observed = fs::read_dir(&path).and_then(|entries| {
         entries
             .map(|entry| {
                 entry
@@ -123,8 +139,7 @@ fn build_enforcement_with(
             })
             .try_fold(0_u64, |sum, length| length.map(|length| sum + length))
     });
-    record.plan_store_max_bytes = plan.store.max_bytes.max(observed.unwrap_or(0));
-    let DiskPlan { mut store, db, .. } = plan;
+    record.plan_store_max_bytes = store.max_bytes.max(observed.unwrap_or(0));
     drop(db);
     match (result, store.remove()) {
         (Ok(()), Ok(())) => Ok(()),
@@ -435,12 +450,18 @@ struct DiskPlan<'a> {
 }
 
 impl<'a> DiskPlan<'a> {
-    /// Groups the source list by identity and revision copy (P0 and P1).
-    fn new(build: &EnforcementBuild<'a>, store: PlanStore<'a>) -> Result<Self> {
-        let mut identities: Vec<IdentityRow> = Vec::new();
-        let mut db = plan_db::PlanDb::open(&store.path.join("plan.sqlite"))?;
-        let mut revision_count = 0;
-        {
+    /// Groups the source list by identity and revision copy (P0 and P1). On an error it gives
+    /// the store back, so the caller removes it as on the other failure paths.
+    #[allow(clippy::result_large_err)]
+    fn new(
+        build: &EnforcementBuild<'a>,
+        store: PlanStore<'a>,
+    ) -> std::result::Result<Self, (anyhow::Error, PlanStore<'a>)> {
+        let rows = (|| -> Result<_> {
+            let mut identities: Vec<IdentityRow> = Vec::new();
+            let mut db = plan_db::PlanDb::open(&store.path.join("plan.sqlite"))?;
+            (store.hook)("plan-db")?;
+            let mut revision_count = 0;
             let mut by_name: std::collections::HashMap<&str, u32> =
                 std::collections::HashMap::new();
             let mut copies: std::collections::HashMap<(u32, &str, &str), u32> =
@@ -489,7 +510,12 @@ impl<'a> DiskPlan<'a> {
                     db.put(1, number as u32, identity, &serde_json::to_vec(&row)?)?;
                 }
             }
-        }
+            Ok((db, identities, revision_count))
+        })();
+        let (db, identities, revision_count) = match rows {
+            Ok(rows) => rows,
+            Err(error) => return Err((error, store)),
+        };
         let mut sorted: Vec<u32> = (0..identities.len() as u32).collect();
         sorted.sort_by(|left, right| {
             identities[*left as usize]
@@ -833,6 +859,8 @@ impl<'a> DiskPlan<'a> {
         for enforcement in [false, true] {
             self.ordered(enforcement)?;
         }
+        #[cfg(test)]
+        disk_plan_tests::before_rank_check(self);
         for source in 0..self.source_count {
             let mut row = self.row(source)?;
             row.promulgation_rank = self.db.source_rank(false, source as u32)?;
@@ -856,6 +884,12 @@ impl<'a> DiskPlan<'a> {
             );
             self.db
                 .put(0, source as u32, row.identity, &serde_json::to_vec(&row)?)?;
+        }
+        for enforcement in [false, true] {
+            ensure!(
+                self.db.ranks_follow_order(enforcement)?,
+                "DATE_INDEX_INVALID: duplicate, unsafe, or unordered rank"
+            );
         }
         Ok(())
     }

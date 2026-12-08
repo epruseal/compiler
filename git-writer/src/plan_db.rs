@@ -205,6 +205,55 @@ impl PlanDb {
         }
         Ok(())
     }
+    /// Whether the ranks of one semantic start at 0, have no gap, cover every ordered source once
+    /// and follow the strict order of `(date, key, source)`, with each rank at most 2^53 - 1.
+    /// It reads one rank at a time, as `DatePlan::validate_occurrences` compares each rank with
+    /// the sorted position.
+    pub(super) fn ranks_follow_order(&self, semantic: bool) -> anyhow::Result<bool> {
+        let (ordered, ranked): (u64, u64) = self.connection.prepare_cached(
+            "SELECT (SELECT COUNT(*) FROM ordering WHERE semantic=?1),(SELECT COUNT(*) FROM ranks WHERE semantic=?1)",
+        )?.query_row([semantic], |row| Ok((row.get(0)?, row.get(1)?)))?;
+        let mut previous: Option<(String, Vec<u8>, u32)> = None;
+        let mut rank = 0_u64;
+        loop {
+            let next: Option<OrderedRecord> = self.connection.prepare_cached(
+                "SELECT o.date,o.key,o.source FROM ranks r JOIN ordering o ON o.semantic=r.semantic AND o.source=r.source WHERE r.semantic=?1 AND r.rank=?2",
+            )?.query_row(params![semantic, rank], ordered_record).optional()?;
+            let Some(next) = next else {
+                break;
+            };
+            let current = (next.date.clone(), next.key.clone(), next.source);
+            if rank > 9_007_199_254_740_991
+                || previous.as_ref().is_some_and(|previous| *previous >= current)
+            {
+                return Ok(false);
+            }
+            previous = Some(current);
+            rank += 1;
+        }
+        Ok(rank == ordered && rank == ranked)
+    }
+    #[cfg(test)]
+    pub(super) fn swap_ranks(&mut self, semantic: bool, left: u64, right: u64) {
+        let source = |rank: u64| -> u32 {
+            self.connection
+                .query_row(
+                    "SELECT source FROM ranks WHERE semantic=?1 AND rank=?2",
+                    params![semantic, rank],
+                    |row| row.get(0),
+                )
+                .unwrap()
+        };
+        let (a, b) = (source(left), source(right));
+        for (rank, source) in [(left, b), (right, a)] {
+            self.connection
+                .execute(
+                    "UPDATE ranks SET source=?3 WHERE semantic=?1 AND rank=?2",
+                    params![semantic, rank, source],
+                )
+                .unwrap();
+        }
+    }
     pub(super) fn source_rank(&self, semantic: bool, source: u32) -> anyhow::Result<Option<u64>> {
         Ok(self
             .connection

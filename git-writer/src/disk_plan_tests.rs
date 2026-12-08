@@ -345,7 +345,14 @@ fn plan_store_is_exclusive_sibling() {
 
 #[test]
 fn failure_removes_own_paths() {
-    for stage in ["store-write", "index", "source-change", "resolve", "replay"] {
+    for stage in [
+        "plan-db",
+        "store-write",
+        "index",
+        "source-change",
+        "resolve",
+        "replay",
+    ] {
         let temp = tempfile::tempdir().unwrap();
         let prior = temp.path().join(".out.git.plan-prior");
         fs::create_dir(&prior).unwrap();
@@ -382,6 +389,10 @@ fn failure_removes_own_paths() {
         }
         assert!(record.value()["compiler_max_rss_kib"].as_i64().unwrap() > 0);
         assert!(record.value()["plan_store_max_bytes"].is_u64());
+        if stage == "plan-db" {
+            // The database file was written before the failure, so the final size is observed.
+            assert!(record.plan_store_max_bytes > 0);
+        }
         assert!(prior.exists());
     }
 }
@@ -652,7 +663,12 @@ fn planning_inputs_end_before_replay() {
     let temp = tempfile::tempdir().unwrap();
     let output = temp.path().join("out.git");
     let index = temp.path().join("index.json");
-    let entered = std::sync::Barrier::new(2);
+    // The same count as `plan_identities` (20 identities): with one CPU there is one worker,
+    // and a barrier for two would wait forever.
+    let workers = std::thread::available_parallelism()
+        .map_or(1, std::num::NonZeroUsize::get)
+        .min(2);
+    let entered = std::sync::Barrier::new(workers);
     let read = |number: usize| {
         if number < 2 {
             entered.wait();
@@ -672,7 +688,13 @@ fn planning_inputs_end_before_replay() {
         &hook,
     )
     .unwrap_err();
-    assert_eq!(error.to_string(), "fatal store error");
+    if workers == 2 {
+        assert_eq!(error.to_string(), "fatal store error");
+    } else {
+        // One worker may plan the next identity before the low source error stops it, so the
+        // fatal error happens or not; both runs end with the error of the higher class.
+        assert!(["fatal store error", "low source error"].contains(&error.to_string().as_str()));
+    }
     assert!(!output.exists());
     assert!(!record.plan_store.unwrap().exists());
 }
@@ -761,4 +783,37 @@ fn sqlite_partial_commit_waits_for_workers_and_preserves_outputs() {
 }
 pub(super) fn partial_commit_requested() -> bool {
     SQL_PHASE.with(|state| state.borrow().is_some())
+}
+
+thread_local! {
+    static SWAP_RANKS: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+pub(super) fn before_rank_check(plan: &mut DiskPlan<'_>) {
+    if SWAP_RANKS.with(|state| state.get()) == Some(false) {
+        plan.db.swap_ranks(true, 0, 1);
+        SWAP_RANKS.with(|state| state.set(Some(true)));
+    }
+}
+
+#[test]
+fn swapped_ranks_are_rejected() {
+    let temp = tempfile::tempdir().unwrap();
+    let output = temp.path().join("out.git");
+    let index = temp.path().join("index.json");
+    let sources = vec![source("1", 1), source("2", 2)];
+    let read = |number: usize| Ok((sources[number].clone(), None));
+    SWAP_RANKS.with(|state| state.set(Some(false)));
+    let result = build_enforcement_with(
+        build(&sources, &output, &index, "admrules"),
+        read,
+        &mut RunRecord::default(),
+        &|_| Ok(()),
+    );
+    assert_eq!(SWAP_RANKS.with(|state| state.take()), Some(true));
+    assert_eq!(
+        result.unwrap_err().to_string(),
+        "DATE_INDEX_INVALID: duplicate, unsafe, or unordered rank"
+    );
+    assert!(!output.exists());
 }
