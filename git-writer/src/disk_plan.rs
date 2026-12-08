@@ -80,6 +80,8 @@ impl RunRecord {
 
 /// The largest resident set size in KiB of the process (`RUSAGE_SELF`) or of the largest child
 /// that it waited for (`RUSAGE_CHILDREN`), or -1 when the system cannot tell.
+/// On Linux, a child that starts with vfork or posix_spawn gets the high-water RSS of this
+/// process at exec. Thus the child value is only an upper bound of the Git child use.
 fn max_rss(who: libc::c_int) -> i64 {
     let mut usage = std::mem::MaybeUninit::<libc::rusage>::zeroed();
     // SAFETY: `getrusage` writes only the structure that the pointer gives.
