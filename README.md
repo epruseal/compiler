@@ -203,7 +203,7 @@ consumer CLI의 날짜 조회(`--date`와 `--date-index`)는 index의 날짜를 
 법령, 행정규칙, 자치법규 컴파일러는 `--attachments-dir <DIR>`을 받습니다(legalize-pipeline 이슈 13).
 `<DIR>`은 pipeline이 별표 원문을 모으고 kordoc으로 변환한 첨부 캐시의 루트입니다. pipeline에서는 `LEGALIZE_ATTACHMENT_CACHE_DIR`, 없으면 `<CACHE_ROOT>/attachments`입니다.
 이 옵션은 Python 빌드의 `--attachments`와 같은 결과를 냅니다. 기본 공포일 빌드와 시행일 빌드에 모두 적용됩니다.
-행정규칙과 자치법규의 `--tree`와 `--validate`도 본문을 렌더링하므로 같은 캐시 검사를 거칩니다. 법령 `--validate`는 본문을 렌더링하지 않으므로 `<DIR>`이 디렉터리인지만 확인합니다.
+행정규칙과 자치법규의 `--tree`와 `--validate`도 본문을 렌더링하므로 같은 캐시 검사를 거칩니다. 법령 `--validate`는 본문을 렌더링하지 않지만, 옵션을 주면 모든 첨부 항목의 기록을 같은 규칙으로 검사하고 손상이면 종료 코드 1로 끝납니다.
 옵션을 주지 않으면 출력은 옵션이 생기기 전과 바이트 단위로 같습니다.
 
 컴파일러는 키 디렉터리 `<DIR>/<shard>/<key>/`의 `meta.json`, `convert.json`, `converted.md`만 읽습니다.
@@ -216,9 +216,9 @@ consumer CLI의 날짜 조회(`--date`와 `--date-index`)는 index의 날짜를 
 - `원문키`: 링크에서 꺼낸 키입니다. 링크를 판정할 수 없으면 쓰지 않습니다.
 - `원문상태`: `링크오류`, `미수집`(`meta.json` 없음), `수집실패`, `수집됨` 가운데 하나입니다.
 - `원문sha256`, `원문크기`, `원문형식`: 수집에 성공한 원문의 SHA-256, 바이트 수, 형식입니다. `원문크기`는 따옴표 없는 정수입니다.
-- `원문실패사유`: 수집 실패 사유 코드입니다.
+- `원문실패사유`: 수집 실패 사유 코드입니다. `http_`와 숫자 세 자리, 또는 `too_many_redirects`, `redirect_off_host`, `network_error`, `too_large`, `unexpected_encoding`, `empty_body`, `truncated`, `html_error`, `text_error` 가운데 하나입니다.
 - `변환상태`: 수집된 원문의 `미변환`(`convert.json`이 없거나 다른 원문의 기록), `변환실패`, `변환됨` 가운데 하나입니다.
-- `변환실패사유`: 변환 실패 사유 코드입니다.
+- `변환실패사유`: 변환 실패 사유 코드입니다. `unsupported_format`, `converter_error`, `timeout`, `empty_output`, `output_too_large` 가운데 하나입니다.
 
 `변환됨` 항목이 하나라도 있으면 본문 끝의 줄바꿈을 모두 떼고 `## 첨부` 절을 덧붙입니다.
 `변환됨` 항목마다 frontmatter 순서로 `### <제목>` 줄과 `converted.md` 내용을 잇습니다. 제목의 줄바꿈은 공백 하나로 바꾸고, 제목이 비면 `<별표구분> <별표번호>`를 씁니다.
@@ -228,12 +228,15 @@ consumer CLI의 날짜 조회(`--date`와 `--date-index`)는 index의 날짜를 
 
 - `<DIR>`이 디렉터리가 아닙니다.
 - `meta.json`이나 `convert.json`이 JSON 객체가 아니거나, 최상위 키가 중복되거나, pipeline 명세의 필드 표에 맞지 않습니다. 예를 들어 `schema`가 정수 1이 아니거나, `key`가 디렉터리 키와 다르거나, SHA-256이 소문자 hex 64자가 아니거나, `size`가 1 이상의 정수가 아니거나, `status`나 `format`이 정해진 값이 아니면 실패합니다. JSON의 `true`와 소수는 정수로 받지 않습니다. 표에 없는 키는 무시합니다.
+- 실패 기록의 `reason`이 위 사유 코드가 아닙니다.
 - 변환 성공 기록이 있는데 `converted.md`가 없거나, 크기나 SHA-256이 `convert.json`과 다르거나, UTF-8이 아닙니다.
 - 없는 파일이 아닌 다른 이유로 기록 파일을 읽지 못합니다.
 
 한 데이터 저장소는 처음 빌드한 모드(옵션 켬 또는 끔)를 이후 모든 rebuild와 update에서 그대로 써야 합니다. 권장 순서는 fetch, convert, 그 다음 빌드입니다.
+fetch, convert와 빌드를 같은 캐시에 동시에 돌리지 마세요. 빌드는 키 디렉터리의 `.lock`을 잡지 않으므로, 쓰는 도중의 기록을 읽으면 손상으로 멈추거나 섞인 상태를 렌더링할 수 있습니다.
 Python 변환기와의 바이트 일치는 세 크레이트의 `tests/python_parity.rs`가 확인합니다. 법령 시험은 `laws.converter.law_to_markdown`을 subprocess로 부릅니다. 첨부를 켠 시험은 참조 저장소에 `core/attachments.py`가 있어야 합니다.
-법령 frontmatter는 PyYAML과 serde_yaml이 각각 따옴표를 정합니다. `원문sha256` 값이 `0`으로 시작하고 8이나 9를 담은 숫자열이거나, `e` 하나를 낀 숫자열로 유한 실수가 되면 두 라이브러리의 따옴표가 다릅니다. 컴파일러는 이 경우를 따로 다루지 않습니다.
+법령 frontmatter는 PyYAML과 serde_yaml이 각각 따옴표를 정합니다. 사유 값은 위 코드로 제한되므로 두 라이브러리가 같게 씁니다. `원문키`는 양쪽 모두 따옴표를 붙입니다.
+남은 차이는 `원문sha256`뿐입니다. 값이 `0`으로 시작하고 8이나 9를 담은 숫자열이거나, `e` 하나를 낀 숫자열로 유한 실수가 되면 두 라이브러리의 따옴표가 다릅니다. 컴파일러는 이 경우를 따로 다루지 않습니다.
 
 ## CI 4종 게이트
 
