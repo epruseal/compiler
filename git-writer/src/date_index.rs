@@ -22389,6 +22389,37 @@ mod llm_tests {
     }
 
     #[test]
+    fn refs_merge_follows_name_order() {
+        let mut sources = Vec::new();
+        for identity in ["2", "1"] {
+            let mut earlier = dated("700109", "20240101", "20241231");
+            let mut repeal = source(
+                "700110",
+                "20240601",
+                "20240701",
+                "폐지",
+                "부칙\n이 조례는 2024년 7월 1일부터 시행한다.",
+            );
+            for item in [&mut earlier, &mut repeal] {
+                item.identity = identity.into();
+                item.canonical_path = format!("{identity}.md");
+                item.source_path = format!("{identity}-{}.xml", item.revision);
+            }
+            sources.extend([earlier, repeal]);
+        }
+        let plain = without(&sources);
+        let ledger = cross_ledger(
+            &plain,
+            &[
+                (1, "2024-06-01", None, "cross-sentence"),
+                (3, "2024-06-01", None, "cross-sentence"),
+            ],
+            None,
+        );
+        disk_plan_tests::compare_with("ordinances", sources, Some(&ledger));
+    }
+
+    #[test]
     fn a_withdrawn_repeal_named_by_the_repeal_rule_is_reported() {
         // design-v3.5-crosscheck.md 6: the earlier revision keeps the repeal evidence, and the
         // manifest names the pair.

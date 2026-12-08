@@ -817,3 +817,46 @@ fn swapped_ranks_are_rejected() {
     );
     assert!(!output.exists());
 }
+
+
+#[test]
+fn laws_secondary_key_order() {
+    // One date group, all with a promulgation date: the laws key is name, number, serial.
+    let mut a = source("1", 1);
+    a.secondary_name = "b".into();
+    a.secondary_number = 1;
+    let mut b = source("2", 2);
+    b.secondary_name = "a".into();
+    b.secondary_number = 3;
+    let mut c = source("3", 3);
+    c.secondary_name = "a".into();
+    c.secondary_number = 2;
+    compare("laws", vec![a, b, c]);
+}
+
+#[test]
+fn list_error_after_listed_source_error() {
+    let temp = tempfile::tempdir().unwrap();
+    let output = temp.path().join("out.git");
+    let index = temp.path().join("index.json");
+    let sources = vec![source("1", 1), source("2", 2)];
+    let read = |number: usize| -> Result<(SourceRevision, Option<Prepared>)> {
+        anyhow::ensure!(number != 1, "listed source error");
+        Ok((sources[number].clone(), None))
+    };
+    let expected = DatePlan::from_sources_with(
+        "admrules",
+        true,
+        (0..sources.len())
+            .map(|number| read(number).map(|(source, _)| source))
+            .chain(std::iter::once(Err(anyhow::anyhow!("list error")))),
+        false,
+        None,
+    )
+    .err()
+    .unwrap();
+    let mut input = build(&sources, &output, &index, "admrules");
+    input.list_error = Some(anyhow::anyhow!("list error"));
+    let found = build_enforcement(input, &read, &mut RunRecord::default()).unwrap_err();
+    assert_eq!(format!("{found:#}"), format!("{expected:#}"));
+}
