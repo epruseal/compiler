@@ -9,6 +9,7 @@ use std::sync::OnceLock;
 
 use anyhow::{Context, Result, ensure};
 use clap::Parser;
+use git_writer::attachments::{AttachmentStore, FieldValue, Resolution};
 use git_writer::date_index::{
     DatePlan, EnforcementBuild, ListedSource, RunRecord, SourceRevision, build_enforcement, sha256,
 };
@@ -72,6 +73,11 @@ struct Cli {
     /// source. Other modes refuse it.
     #[arg(long)]
     llm_ledger: Option<PathBuf>,
+    /// Attachment cache of pipeline#13. With it, 별표 entries get the cache state and converted
+    /// attachments are appended to the body. The compiler reads only `meta.json`,
+    /// `convert.json` and `converted.md` there.
+    #[arg(long)]
+    attachments_dir: Option<PathBuf>,
 }
 
 /// Minimal build manifest shared by non-law compilers.
@@ -204,6 +210,12 @@ fn run(cli: Cli) -> Result<()> {
     if cli.llm_ledger.is_some() && cli.commit_date_basis != CommitDateBasis::Enforcement {
         anyhow::bail!("--llm-ledger requires --commit-date-basis enforcement");
     }
+    let attachments = cli
+        .attachments_dir
+        .as_deref()
+        .map(AttachmentStore::open)
+        .transpose()?;
+    let attachments = attachments.as_ref();
     if cli.commit_date_basis == CommitDateBasis::Enforcement {
         let manifest = cli
             .manifest
@@ -214,7 +226,7 @@ fn run(cli: Cli) -> Result<()> {
         }
         if !cli.validate {
             let mut record = RunRecord::default();
-            let result = compile_enforcement(&cli, manifest, &mut record);
+            let result = compile_enforcement(&cli, manifest, &mut record, attachments);
             record.emit();
             return result;
         }
@@ -228,7 +240,7 @@ fn run(cli: Cli) -> Result<()> {
         let mut dates = DatePlan::from_sources_with(
             "admrules",
             true,
-            date_sources(&cli.cache_dir, cli.limit, skipped.clone())?,
+            date_sources(&cli.cache_dir, cli.limit, skipped.clone(), attachments)?,
             false,
             ledger.as_ref(),
         )?;
@@ -246,7 +258,12 @@ fn run(cli: Cli) -> Result<()> {
         return Ok(());
     }
     if cli.validate {
-        validate_cache(&cli.cache_dir, cli.limit, cli.manifest.as_deref())
+        validate_cache(
+            &cli.cache_dir,
+            cli.limit,
+            cli.manifest.as_deref(),
+            attachments,
+        )
     } else if cli.tree {
         if let Some(path) = &cli.manifest {
             anyhow::bail!(
@@ -262,13 +279,13 @@ fn run(cli: Cli) -> Result<()> {
             fs::write(cli.output.join("README.md"), REPOSITORY_README)?;
         }
         let (entries, snapshot_applied) =
-            render_admrule_entries_with_snapshot(&cli.cache_dir, cli.limit)?;
+            render_admrule_entries_with_snapshot(&cli.cache_dir, cli.limit, attachments)?;
         let destination = DatePlan::check_destination(&cli.output, None, false)?;
         let skipped = SkippedSources::default();
         let mut dates = DatePlan::from_sources(
             "admrules",
             false,
-            date_sources(&cli.cache_dir, cli.limit, skipped.clone())?,
+            date_sources(&cli.cache_dir, cli.limit, skipped.clone(), attachments)?,
             false,
         )?;
         record_skipped(&mut dates, &skipped);
@@ -293,6 +310,7 @@ fn run(cli: Cli) -> Result<()> {
             &cli.output,
             cli.limit,
             cli.manifest.as_deref(),
+            attachments,
         )
     }
 }
@@ -300,7 +318,7 @@ fn run(cli: Cli) -> Result<()> {
 /// Compile XML directly into a bare Git repository.
 #[cfg(test)]
 fn compile_bare_repo(cache_dir: &Path, output: &Path, limit: Option<usize>) -> Result<()> {
-    compile_bare_repo_with_manifest(cache_dir, output, limit, None)
+    compile_bare_repo_with_manifest(cache_dir, output, limit, None, None)
 }
 
 /// Compile XML directly into a bare Git repository, optionally writing a manifest.
@@ -309,8 +327,10 @@ fn compile_bare_repo_with_manifest(
     output: &Path,
     limit: Option<usize>,
     manifest: Option<&Path>,
+    attachments: Option<&AttachmentStore>,
 ) -> Result<()> {
-    let (entries, snapshot_applied) = render_admrule_entries_with_snapshot(cache_dir, limit)?;
+    let (entries, snapshot_applied) =
+        render_admrule_entries_with_snapshot(cache_dir, limit, attachments)?;
     if entries.is_empty() {
         anyhow::bail!(
             "no valid admrule XML files found under {}",
@@ -322,7 +342,7 @@ fn compile_bare_repo_with_manifest(
     let mut dates = DatePlan::from_sources(
         "admrules",
         false,
-        date_sources(cache_dir, limit, skipped.clone())?,
+        date_sources(cache_dir, limit, skipped.clone(), attachments)?,
         false,
     )?;
     record_skipped(&mut dates, &skipped);
@@ -412,7 +432,12 @@ fn compile_bare_repo_with_manifest(
 
 /// Builds the enforcement repository, its date index and its diagnostic file (compiler#44): the
 /// source list here, the plan in a plan store next to the output.
-fn compile_enforcement(cli: &Cli, manifest: &Path, record: &mut RunRecord) -> Result<()> {
+fn compile_enforcement(
+    cli: &Cli,
+    manifest: &Path,
+    record: &mut RunRecord,
+    attachments: Option<&AttachmentStore>,
+) -> Result<()> {
     let destination = DatePlan::check_destination(&cli.output, Some(manifest), true)?;
     let ledger = cli
         .llm_ledger
@@ -426,7 +451,14 @@ fn compile_enforcement(cli: &Cli, manifest: &Path, record: &mut RunRecord) -> Re
         let (path, canonical_path) = &rules[number];
         let (xml, rule) = load_admrule(path, file_stem(path))?;
         Ok((
-            date_source(&cache, path, xml, &rule, canonical_path.clone())?,
+            date_source(
+                &cache,
+                path,
+                xml,
+                &rule,
+                canonical_path.clone(),
+                attachments,
+            )?,
             None,
         ))
     };
@@ -451,6 +483,11 @@ fn compile_enforcement(cli: &Cli, manifest: &Path, record: &mut RunRecord) -> Re
 /// The enforcement build of the full plan in memory, the reference of `compile_enforcement`.
 #[cfg(test)]
 fn compile_enforcement_reference(cli: &Cli, manifest: &Path) -> Result<()> {
+    let attachments = cli
+        .attachments_dir
+        .as_deref()
+        .map(AttachmentStore::open)
+        .transpose()?;
     let destination = DatePlan::check_destination(&cli.output, Some(manifest), true)?;
     let skipped = SkippedSources::default();
     let ledger = cli
@@ -461,7 +498,12 @@ fn compile_enforcement_reference(cli: &Cli, manifest: &Path) -> Result<()> {
     let mut dates = DatePlan::from_sources_with(
         "admrules",
         true,
-        date_sources(&cli.cache_dir, cli.limit, skipped.clone())?,
+        date_sources(
+            &cli.cache_dir,
+            cli.limit,
+            skipped.clone(),
+            attachments.as_ref(),
+        )?,
         false,
         ledger.as_ref(),
     )?;
@@ -558,11 +600,12 @@ fn record_skipped(dates: &mut DatePlan, skipped: &SkippedSources) {
 /// An archived copy with the same name as an active copy was never read by the original build.
 /// If such a copy cannot be parsed, it is left out of the index and recorded in `skipped`. Any
 /// other unparsable source stops the build, as it did before.
-fn date_sources(
-    cache: &Path,
+fn date_sources<'a>(
+    cache: &'a Path,
     limit: Option<usize>,
     skipped: SkippedSources,
-) -> Result<impl Iterator<Item = Result<SourceRevision>> + use<'_>> {
+    attachments: Option<&'a AttachmentStore>,
+) -> Result<impl Iterator<Item = Result<SourceRevision>> + use<'a>> {
     let files = source_files(cache, limit)?;
     let mut registry = PathRegistry::new();
     let mut paths = BTreeMap::new();
@@ -587,7 +630,14 @@ fn date_sources(
                     .replace('\\', "/")
             })
             .clone();
-        Some(date_source(cache, &path, xml, &rule, canonical_path))
+        Some(date_source(
+            cache,
+            &path,
+            xml,
+            &rule,
+            canonical_path,
+            attachments,
+        ))
     }))
 }
 
@@ -623,6 +673,7 @@ fn date_source(
     xml: Vec<u8>,
     rule: &Admrule,
     canonical_path: String,
+    attachments: Option<&AttachmentStore>,
 ) -> Result<SourceRevision> {
     Ok(SourceRevision {
         identity: rule.identity().to_owned(),
@@ -636,7 +687,7 @@ fn date_source(
         enforcement: rule.effective_date_raw.clone(),
         amendment: rule.amendment.clone(),
         repeal: rule.is_repeal(),
-        markdown: render_markdown(rule).into_bytes(),
+        markdown: render_markdown_with(rule, attachments)?.into_bytes(),
         secondary_name: String::new(),
         secondary_number: 0,
         serial: rule.serial.parse().unwrap_or(u64::MAX),
@@ -646,9 +697,14 @@ fn date_source(
 }
 
 /// Scans input cache and emits a JSON validation report without writing output.
-fn validate_cache(cache_dir: &Path, limit: Option<usize>, manifest: Option<&Path>) -> Result<()> {
+fn validate_cache(
+    cache_dir: &Path,
+    limit: Option<usize>,
+    manifest: Option<&Path>,
+    attachments: Option<&AttachmentStore>,
+) -> Result<()> {
     let total_xml = read_xml_files(cache_dir)?.len();
-    let entries = render_admrule_entries(cache_dir, limit)?;
+    let entries = render_admrule_entries(cache_dir, limit, attachments)?;
     let report = ValidationReport {
         schema_version: 1,
         total_xml,
@@ -732,13 +788,18 @@ fn load_admrule(path: &Path, fallback: &str) -> Result<(Vec<u8>, Admrule)> {
     Ok((raw, parsed))
 }
 
-fn render_admrule_entries(cache_dir: &Path, limit: Option<usize>) -> Result<Vec<ImportEntry>> {
-    render_admrule_entries_with_snapshot(cache_dir, limit).map(|(entries, _)| entries)
+fn render_admrule_entries(
+    cache_dir: &Path,
+    limit: Option<usize>,
+    attachments: Option<&AttachmentStore>,
+) -> Result<Vec<ImportEntry>> {
+    render_admrule_entries_with_snapshot(cache_dir, limit, attachments).map(|(entries, _)| entries)
 }
 
 fn render_admrule_entries_with_snapshot(
     cache_dir: &Path,
     limit: Option<usize>,
+    attachments: Option<&AttachmentStore>,
 ) -> Result<(Vec<ImportEntry>, bool)> {
     let mut files = read_xml_files(cache_dir)?;
     if let Some(limit) = limit {
@@ -758,7 +819,7 @@ fn render_admrule_entries_with_snapshot(
             identity: rule.identity().to_string(),
             delete_only: rule.is_repeal(),
             snapshot: false,
-            content: render_markdown(&rule).into_bytes(),
+            content: render_markdown_with(&rule, attachments)?.into_bytes(),
             message: admrule_commit_message(&rule),
             timestamp: commit_timestamp(&rule.issue_date_raw)?,
             sort_date: compact_date_or_epoch(&rule.issue_date_raw),
@@ -773,7 +834,7 @@ fn render_admrule_entries_with_snapshot(
     });
     let before_snapshot = entries.len();
     if limit.is_none() {
-        append_current_snapshot(cache_dir, &mut entries)?;
+        append_current_snapshot_with(cache_dir, &mut entries, attachments)?;
     }
     let snapshot_applied = entries.len() > before_snapshot;
     assign_previous_paths(&mut entries);
@@ -789,8 +850,18 @@ struct CurrentSnapshot {
     required_body_ids: BTreeSet<String>,
 }
 
-/// Preserve publication history, then restore the source-selected current revision.
+/// `append_current_snapshot_with` without the attachment cache.
+#[cfg(test)]
 fn append_current_snapshot(cache_dir: &Path, entries: &mut Vec<ImportEntry>) -> Result<()> {
+    append_current_snapshot_with(cache_dir, entries, None)
+}
+
+/// Preserve publication history, then restore the source-selected current revision.
+fn append_current_snapshot_with(
+    cache_dir: &Path,
+    entries: &mut Vec<ImportEntry>,
+    attachments: Option<&AttachmentStore>,
+) -> Result<()> {
     let snapshot_path = cache_dir.join("current_snapshot.json");
     if !snapshot_path.exists() {
         return Ok(());
@@ -875,7 +946,7 @@ fn append_current_snapshot(cache_dir: &Path, entries: &mut Vec<ImportEntry>) -> 
                 identity: identity.clone(),
                 delete_only: false,
                 snapshot: true,
-                content: render_markdown(&rule).into_bytes(),
+                content: render_markdown_with(&rule, attachments)?.into_bytes(),
                 message: CURRENT_TREE_MESSAGE.to_string(),
                 timestamp,
                 sort_date: compact_date_or_epoch(&snapshot.observed_on),
@@ -987,7 +1058,7 @@ fn commit_timestamp(raw: &str) -> Result<i64> {
 /// Compile every XML file under `cache_dir` into `output`.
 #[cfg(test)]
 fn compile_dir(cache_dir: &Path, output: &Path, limit: Option<usize>) -> Result<()> {
-    write_tree(&render_admrule_entries(cache_dir, limit)?, output)
+    write_tree(&render_admrule_entries(cache_dir, limit, None)?, output)
 }
 
 /// Writes already rendered entries as a Markdown tree.
@@ -1767,12 +1838,16 @@ fn issue_date(raw: &str) -> (String, bool) {
     }
 }
 
-fn render_attachments_yaml(attachments: &[Attachment]) -> String {
+/// Renders `첨부파일`. With resolutions, each entry gets the attachment cache state.
+fn render_attachments_yaml(
+    attachments: &[Attachment],
+    resolutions: Option<&[Resolution]>,
+) -> String {
     if attachments.is_empty() {
         return "첨부파일: []\n".to_string();
     }
     let mut out = String::from("첨부파일:\n");
-    for attachment in attachments {
+    for (index, attachment) in attachments.iter().enumerate() {
         out.push_str(&format!(
             "- 별표번호: {}\n  별표가지번호: {}\n  별표구분: {}\n  제목: {}\n",
             yaml_string(&attachment.bylaw_no),
@@ -1791,6 +1866,14 @@ fn render_attachments_yaml(attachments: &[Attachment]) -> String {
                 "  PDF링크: {}\n",
                 yaml_string(&attachment.pdf_link)
             ));
+        }
+        for (name, value) in resolutions.map_or_else(Vec::new, |found| found[index].fields()) {
+            match value {
+                FieldValue::Text(text) => {
+                    out.push_str(&format!("  {name}: {}\n", yaml_string(text)));
+                }
+                FieldValue::Integer(number) => out.push_str(&format!("  {name}: {number}\n")),
+            }
         }
     }
     out
@@ -2031,8 +2114,40 @@ fn take_digits(value: &str) -> Option<(&str, &str)> {
     }
 }
 
-/// Render Markdown.
+/// Renders Markdown without the attachment cache.
+#[cfg(test)]
 fn render_markdown(rule: &Admrule) -> String {
+    render_markdown_resolved(rule, None)
+}
+
+/// Renders Markdown. With an attachment store, the 별표 entries get the cache state and
+/// converted attachments are appended (pipeline#13).
+fn render_markdown_with(rule: &Admrule, attachments: Option<&AttachmentStore>) -> Result<String> {
+    let resolutions = git_writer::attachments::resolve_all(
+        attachments,
+        rule.attachments
+            .iter()
+            .map(|attachment| (attachment.file_link.as_str(), attachment.pdf_link.as_str())),
+    )?;
+    let markdown = render_markdown_resolved(rule, resolutions.as_deref());
+    let converted = rule
+        .attachments
+        .iter()
+        .zip(resolutions.iter().flatten())
+        .filter_map(|(attachment, resolution)| {
+            let text = resolution.converted.as_deref()?;
+            let heading = git_writer::attachments::heading_line(
+                &attachment.title,
+                &attachment.kind,
+                &attachment.bylaw_no,
+            );
+            Some((heading, text))
+        });
+    Ok(git_writer::attachments::append_section(markdown, converted))
+}
+
+/// Renders Markdown with the resolved attachment states, if any.
+fn render_markdown_resolved(rule: &Admrule, resolutions: Option<&[Resolution]>) -> String {
     let (issue_date, epoch_clamped) = issue_date(&rule.issue_date_raw);
     let source_links: Vec<_> = rule
         .attachments
@@ -2079,7 +2194,7 @@ fn render_markdown(rule: &Admrule) -> String {
             .collect::<String>();
         format!("기관경로:\n{items}")
     };
-    let attachments_yaml = render_attachments_yaml(&rule.attachments);
+    let attachments_yaml = render_attachments_yaml(&rule.attachments, resolutions);
     format!(
         "---\n행정규칙ID: {}\n행정규칙일련번호: {}\n행정규칙명: {}\n행정규칙종류: {}\n상위기관명: {}\n소관부처명: {}\n{}{}기관코드: {}\n발령번호: {}\n발령일자: {}\n시행일자: {}\n제개정구분: {}\n제개정구분코드: {}\n현행연혁구분: {}\n현행여부: {}\n본문출처: {}\n출처: {}\n{}발령일자보정: {}\n발령일자원문: {}\n---\n\n{}\n",
         yaml_string(&rule.rule_id),

@@ -18,6 +18,9 @@ use crc32fast::Hasher as Crc32Hasher;
 use sha1::{Digest, Sha1};
 use smallvec::SmallVec;
 
+/// Reads the 별표 attachment cache of pipeline#13 for rendering.
+pub mod attachments;
+
 /// Plans date events and preserves source revisions for date queries.
 pub mod date_index;
 

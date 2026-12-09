@@ -20,6 +20,7 @@ use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
 use clap::Parser;
+use git_writer::attachments::AttachmentStore;
 use git_writer::date_index::{
     DatePlan, EnforcementBuild, ListedSource, Prepared, RunRecord, SourceRevision,
     build_enforcement,
@@ -33,7 +34,7 @@ use crate::diagnostics::{
 };
 use crate::git_repo::{BareRepoWriter, GitTimestampKst, RepoPathBuf, hex, precompute_blob};
 use crate::render::{
-    EntryKind, PathRegistry, build_commit_message, law_to_date_markdown, law_to_markdown,
+    EntryKind, PathRegistry, build_commit_message, law_to_date_markdown, law_to_markdown_with,
 };
 use crate::xml_parser::{LawDetail, LawMetadata, parse_law_body, parse_metadata_only};
 
@@ -98,6 +99,12 @@ struct Cli {
     /// Select the date used for repository history.
     #[arg(long, value_enum, default_value_t = CommitDateBasis::Promulgation)]
     commit_date_basis: CommitDateBasis,
+
+    /// Attachment cache of pipeline#13. With it, 별표 entries get the cache state and converted
+    /// attachments are appended to the body. The compiler reads only `meta.json`,
+    /// `convert.json` and `converted.md` there.
+    #[arg(long)]
+    attachments_dir: Option<PathBuf>,
 }
 
 /// Amendment metadata loaded from cached history JSON.
@@ -465,6 +472,11 @@ fn run_with_record(cli: Cli, record: &mut RunRecord) -> Result<()> {
     } else {
         cli.on_anomaly
     };
+    let attachments = cli
+        .attachments_dir
+        .as_deref()
+        .map(AttachmentStore::open)
+        .transpose()?;
 
     eprintln!("1. Loading amendment history");
     eprintln!("2. Scanning cache metadata");
@@ -492,7 +504,15 @@ fn run_with_record(cli: Cli, record: &mut RunRecord) -> Result<()> {
         let items = entries.chunks(DATE_CHUNK_SIZE).flat_map(|chunk| {
             chunk
                 .par_iter()
-                .map(|entry| prepare_date_source(&cli.cache_dir, entry, keep_markdown, render))
+                .map(|entry| {
+                    prepare_date_source(
+                        &cli.cache_dir,
+                        entry,
+                        keep_markdown,
+                        render,
+                        attachments.as_ref(),
+                    )
+                })
                 .collect::<Vec<_>>()
         });
         DatePlan::from_prepared("laws", enforcement, items)
@@ -505,6 +525,10 @@ fn run_with_record(cli: Cli, record: &mut RunRecord) -> Result<()> {
     if cli.validate {
         if enforcement {
             date_plan()?;
+        }
+        // A validation renders no body, so it checks the attachment cache on its own.
+        if let Some(store) = &attachments {
+            check_attachments(&entries, store)?;
         }
         let report = ValidationReport {
             total_xml: diagnostics.total_xml,
@@ -583,7 +607,8 @@ fn run_with_record(cli: Cli, record: &mut RunRecord) -> Result<()> {
         let manifest = serde_json::to_value(&manifest)?;
         let cache = cli.cache_dir.clone();
         let read = move |number: usize| -> Result<(SourceRevision, Option<Prepared>)> {
-            let (source, prepared) = prepare_date_source(&cache, &entries[number], true, true)?;
+            let (source, prepared) =
+                prepare_date_source(&cache, &entries[number], true, true, attachments.as_ref())?;
             Ok((source, Some(prepared)))
         };
         let result = build_enforcement(
@@ -646,10 +671,11 @@ fn run_with_record(cli: Cli, record: &mut RunRecord) -> Result<()> {
         let next = if index + 1 < chunks.len() {
             let next_chunk: Vec<PlannedEntry> = chunks[index + 1].to_vec();
             let next_detail_dir = detail_dir.clone();
+            let next_attachments = attachments.clone();
             Some(std::thread::spawn(move || {
                 next_chunk
                     .par_iter()
-                    .map(|entry| render_entry(&next_detail_dir, entry))
+                    .map(|entry| render_entry(&next_detail_dir, entry, next_attachments.as_ref()))
                     .collect::<Vec<_>>()
             }))
         } else {
@@ -661,7 +687,7 @@ fn run_with_record(cli: Cli, record: &mut RunRecord) -> Result<()> {
         } else {
             chunk
                 .par_iter()
-                .map(|entry| render_entry(&detail_dir, entry))
+                .map(|entry| render_entry(&detail_dir, entry, attachments.as_ref()))
                 .collect::<Vec<_>>()
         };
 
@@ -732,12 +758,19 @@ fn listed_source(entry: &PlannedEntry) -> ListedSource {
 /// The enforcement build of the full plan in memory, the reference of the disk plan in `run`.
 #[cfg(test)]
 fn compile_enforcement_reference(cli: &Cli) -> Result<()> {
+    let attachments = cli
+        .attachments_dir
+        .as_deref()
+        .map(AttachmentStore::open)
+        .transpose()?;
     let (entries, diagnostics) = plan_and_diagnose(&cli.cache_dir)?;
     let destination = DatePlan::check_destination(&cli.output, cli.manifest.as_deref(), true)?;
     let items = entries.chunks(DATE_CHUNK_SIZE).flat_map(|chunk| {
         chunk
             .par_iter()
-            .map(|entry| prepare_date_source(&cli.cache_dir, entry, true, true))
+            .map(|entry| {
+                prepare_date_source(&cli.cache_dir, entry, true, true, attachments.as_ref())
+            })
             .collect::<Vec<_>>()
     });
     let mut dates = DatePlan::from_prepared("laws", true, items)?;
@@ -779,6 +812,7 @@ fn prepare_date_source(
     entry: &PlannedEntry,
     keep_markdown: bool,
     render: bool,
+    attachments: Option<&AttachmentStore>,
 ) -> Result<(SourceRevision, Prepared)> {
     let xml = read_law_xml(&entry.source_path)?;
     let body = parse_law_body_at(&xml, &entry.source_path)?;
@@ -822,7 +856,7 @@ fn prepare_date_source(
                 attachments: body.attachments,
             };
             Some((
-                law_to_date_markdown(&detail, occurrence)?,
+                law_to_date_markdown(&detail, occurrence, attachments)?,
                 occurrence.has_plain_source_dates(),
             ))
         }
@@ -839,6 +873,28 @@ fn prepare_date_source(
         };
     }
     Ok((source, prepared))
+}
+
+/// Resolves every attachment of every entry, so `--validate` stops on a damaged cache like a
+/// build does.
+fn check_attachments(entries: &[PlannedEntry], store: &AttachmentStore) -> Result<()> {
+    entries.par_iter().try_for_each(|entry| {
+        let xml = read_law_xml(&entry.source_path)?;
+        let body = parse_law_body_at(&xml, &entry.source_path)?;
+        git_writer::attachments::resolve_all(
+            Some(store),
+            body.attachments
+                .iter()
+                .map(|attachment| (attachment.file_link.as_str(), attachment.pdf_link.as_str())),
+        )
+        .with_context(|| {
+            format!(
+                "invalid attachment cache for {}",
+                entry.source_path.display()
+            )
+        })?;
+        Ok(())
+    })
 }
 
 /// Reads source bytes with the original path in the error chain.
@@ -858,7 +914,11 @@ fn parse_law_body_at(xml: &[u8], path: &Path) -> Result<crate::xml_parser::LawBo
 }
 
 /// Parses, renders, and packages one planned XML entry for pass 2.
-fn render_entry(detail_dir: &Path, entry: &PlannedEntry) -> Result<Rendered> {
+fn render_entry(
+    detail_dir: &Path,
+    entry: &PlannedEntry,
+    attachments: Option<&AttachmentStore>,
+) -> Result<Rendered> {
     // Pass 2 does the expensive XML parse only after pass 1 has fixed the final order and path.
     let xml_path = detail_dir.join(format!("{}.xml", entry.mst));
     let xml = read_law_xml(&xml_path)?;
@@ -871,7 +931,7 @@ fn render_entry(detail_dir: &Path, entry: &PlannedEntry) -> Result<Rendered> {
     };
     let time = GitTimestampKst::from_promulgation_date(&detail.metadata.promulgation_date)?;
 
-    let markdown = law_to_markdown(&detail)?;
+    let markdown = law_to_markdown_with(&detail, attachments)?;
     let (blob_sha, compressed_blob) = precompute_blob(&markdown);
     let sha256 = git_writer::date_index::sha256(&markdown);
     let message = build_commit_message(&detail.metadata, &entry.mst)?;
@@ -1181,6 +1241,7 @@ mod tests {
             expect_laws: None,
             manifest: None,
             commit_date_basis: CommitDateBasis::Promulgation,
+            attachments_dir: None,
         })
         .unwrap();
     }
@@ -1207,6 +1268,7 @@ mod tests {
             expect_laws: None,
             manifest: Some(manifest_path.clone()),
             commit_date_basis: CommitDateBasis::Promulgation,
+            attachments_dir: None,
         })
         .unwrap();
 
@@ -1246,6 +1308,7 @@ mod tests {
             expect_laws: None,
             manifest: None,
             commit_date_basis: CommitDateBasis::Promulgation,
+            attachments_dir: None,
         })
         .unwrap();
 
@@ -1325,6 +1388,7 @@ mod tests {
             expect_laws: None,
             manifest: None,
             commit_date_basis: CommitDateBasis::Promulgation,
+            attachments_dir: None,
         })
         .unwrap();
 
@@ -1386,6 +1450,7 @@ mod tests {
             expect_laws: None,
             manifest: None,
             commit_date_basis: CommitDateBasis::Promulgation,
+            attachments_dir: None,
         })
         .unwrap();
 
