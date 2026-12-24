@@ -83,6 +83,8 @@ pub struct Article {
     pub content: String,
     /// Paragraph list under the article.
     pub paragraphs: Vec<Paragraph>,
+    /// The note of the article (`조문참고자료`) when it holds the text in force. Empty for other notes.
+    pub text_in_force: String,
 }
 
 /// Addendum block from a law document.
@@ -176,6 +178,23 @@ impl XmlNode {
         for child in &self.children {
             child.collect_descendants(name, out);
         }
+    }
+}
+
+/// Returns the `조문참고자료` text of an article when it holds the text in force.
+///
+/// The article itself then has the text of a later date, and the note says until when the other text
+/// applies: `...까지는 아래의 내용(...)으로 시행됨. < 아 래 > 제1조(...) ...`. That date can be before this
+/// version, and this function does not examine it. Notes about the amendment history, a court
+/// decision or an enforcement date give an empty text. `laws/converter.py` in legalize-pipeline has
+/// the same condition.
+fn text_in_force_from_node(node: &XmlNode) -> String {
+    let note = node.child_text("조문참고자료");
+    if note.contains("아래의 내용") && note.contains("시행됨") {
+        // An XML parser gives each line end as LF. quick-xml keeps the CR in a CDATA section.
+        note.replace("\r\n", "\n").replace('\r', "\n")
+    } else {
+        String::new()
     }
 }
 
@@ -399,6 +418,7 @@ pub fn parse_law_body(xml: &[u8]) -> Result<LawBody> {
             title: node.child_text("조문제목"),
             content: node.child_text("조문내용"),
             paragraphs: Vec::new(),
+            text_in_force: text_in_force_from_node(node),
         };
 
         let mut paragraph_nodes = Vec::new();

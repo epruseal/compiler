@@ -58,12 +58,34 @@ fn law_xml(attachments: &str) -> String {
         <항번호><![CDATA[②]]></항번호>
         <항내용><![CDATA[② 둘째 항이다.]]></항내용>
       </항>
+      <조문참고자료><![CDATA[[법률 제8372호 부칙 제3조에 의하여 2007년 6월 30일까지 시행됨]]]></조문참고자료>
+    </조문단위>
+    <조문단위>
+      <조문번호>2</조문번호>
+      <조문여부>조문</조문여부>
+      <조문제목><![CDATA[감면]]></조문제목>
+      <조문내용><![CDATA[제2조(감면) 2030년에 시행할 글이다.]]></조문내용>
+      <조문참고자료><![CDATA[[전문개정 2023.1.2]]]>
+		<![CDATA[]]>
+		<![CDATA[[부칙 단서에 따라 2029.12.31까지는 아래의 내용으로 시행됨.]]>
+		<![CDATA[]]>
+		<![CDATA[　< 아 래 >]]>
+		<![CDATA[　제2조(감면) 가·나를 [별표 1](수수료)로 감면한다.]]]></조문참고자료>
+      <항>
+        <항번호><![CDATA[①]]></항번호>
+        <항내용><![CDATA[① 2030년에 시행할 항이다.]]></항내용>
+        <호>
+          <호번호><![CDATA[1.]]></호번호>
+          <호내용><![CDATA[1. 2030년에 시행할 호]]></호내용>
+        </호>
+      </항>
     </조문단위>
     <조문단위>
       <조문번호>2</조문번호>
       <조문가지번호>2</조문가지번호>
       <조문여부>조문</조문여부>
       <조문내용><![CDATA[제2조의2 삭제 <2024.1.2>]]></조문내용>
+      <조문참고자료><![CDATA[[시행일] 아래의 내용은 2030년 1월 1일부터 시행한다.]]></조문참고자료>
     </조문단위>
   </조문>
   <부칙>
@@ -193,6 +215,71 @@ fn pipeline_dir() -> Option<PathBuf> {
     candidates
         .into_iter()
         .find(|path| path.join("laws").is_dir())
+}
+
+/// An article whose own text applies later also shows the text in force, after its last paragraph.
+/// A note with only one of the two phrases stays out of the document.
+#[test]
+fn article_note_with_the_text_in_force_follows_the_article() {
+    let temp = tempfile::tempdir().unwrap();
+    let cache = write_cache(temp.path(), "");
+    let actual = rust_markdown(temp.path(), &cache, None);
+    assert!(!actual.contains("제8372호"));
+    assert!(!actual.contains("[시행일]"));
+    let expected = "\
+##### 제2조 (감면)
+
+2030년에 시행할 글이다.
+
+**①** 2030년에 시행할 항이다.
+
+  1\\. 2030년에 시행할 호
+
+[전문개정 2023.1.2]
+
+[부칙 단서에 따라 2029.12.31까지는 아래의 내용으로 시행됨.
+
+< 아 래 >
+
+제2조(감면) 가ㆍ나를 \\[별표 1](수수료)로 감면한다.]
+
+##### 제2조의2
+
+삭제 <2024.1.2>
+";
+    assert!(actual.contains(expected), "{actual}");
+}
+
+/// Python reads each line end of the XML as LF. The two layouts of the note, one CDATA section or one
+/// for each line, give the same document for LF, CRLF and CR.
+#[test]
+fn line_ends_of_the_article_note_do_not_change_the_document() {
+    let temp = tempfile::tempdir().unwrap();
+    let cache = write_cache(temp.path(), "");
+    let detail = cache.join("detail").join(format!("{MST}.xml"));
+    let xml = fs::read_to_string(&detail).unwrap();
+    let expected = rust_markdown(temp.path(), &cache, None);
+
+    let start = xml.find("<조문참고자료><![CDATA[[전문개정").unwrap();
+    let end = start + xml[start..].find("</조문참고자료>").unwrap();
+    let sections = &xml[start..end];
+    let one_section = sections.replace("]]>\n\t\t<![CDATA[", "\n\t\t");
+    assert_eq!(one_section.matches("CDATA").count(), 1);
+    for note in [sections, &one_section] {
+        for line_end in ["\n", "\r\n", "\r"] {
+            let note = note.replace('\n', line_end);
+            fs::write(&detail, [&xml[..start], &note, &xml[end..]].concat()).unwrap();
+            let build = tempfile::tempdir().unwrap();
+            assert_eq!(
+                rust_markdown(build.path(), &cache, None),
+                expected,
+                "{note:?}"
+            );
+            if let Some(pipeline) = pipeline_dir() {
+                assert_eq!(python_markdown(&pipeline, &cache, None), expected);
+            }
+        }
+    }
 }
 
 /// The baseline of §8: without attachments the Python and Rust outputs are the same.

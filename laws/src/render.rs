@@ -126,12 +126,21 @@ impl PathRegistry {
         //
         // Reuse the plain `<group>/<filename>.md` path when the law id matches the
         // previous claimant; otherwise append `(법종)` exactly like the legacy repository did.
+        // If a third law has the same title and type, also append `_<법령ID>`. The daily update of
+        // legalize-pipeline uses the same name.
         //
         let base = RepoPathBuf::kr_file(&group, format!("{filename}.md"));
         if let Some(existing_id) = self.assigned.get(&base)
             && existing_id != law_id
         {
-            let qualified = RepoPathBuf::kr_file(&group, format!("{filename}({law_type}).md"));
+            let mut qualified = RepoPathBuf::kr_file(&group, format!("{filename}({law_type}).md"));
+            if !law_id.is_empty()
+                && let Some(existing_id) = self.assigned.get(&qualified)
+                && existing_id != law_id
+            {
+                qualified =
+                    RepoPathBuf::kr_file(&group, format!("{filename}({law_type})_{law_id}.md"));
+            }
             self.assigned.insert(qualified.clone(), law_id.to_owned());
             if !law_id.is_empty() {
                 self.by_id.insert(law_id.to_owned(), qualified.clone());
@@ -524,6 +533,18 @@ fn render_law(
                     lines.push(String::new());
                 }
             }
+
+            // The source indents these lines or puts each one in its own CDATA section. Trim them, so
+            // that Markdown does not show them as code.
+            for line in
+                escape_accidental_markdown_links(&normalize_law_name(&article.text_in_force))
+                    .split('\n')
+                    .map(str::trim)
+                    .filter(|line| !line.is_empty())
+            {
+                lines.push(line.to_owned());
+                lines.push(String::new());
+            }
         }
 
         lines.join("\n")
@@ -763,6 +784,35 @@ mod tests {
     }
 
     #[test]
+    fn path_registry_keeps_one_path_for_each_law_with_the_same_title_and_type() {
+        let mut registry = PathRegistry::default();
+        let mut path = |law_type, id| {
+            registry
+                .get_law_path("테스트법 시행령", law_type, id)
+                .0
+                .to_string()
+        };
+        assert_eq!(path("대통령령", "ID001"), "kr/테스트법/시행령.md");
+        assert_eq!(path("대통령령", "ID002"), "kr/테스트법/시행령(대통령령).md");
+        assert_eq!(
+            path("대통령령", "ID003"),
+            "kr/테스트법/시행령(대통령령)_ID003.md"
+        );
+        assert_eq!(
+            path("대통령령", "ID004"),
+            "kr/테스트법/시행령(대통령령)_ID004.md"
+        );
+        // A later revision keeps the path of its law.
+        assert_eq!(path("대통령령", "ID002"), "kr/테스트법/시행령(대통령령).md");
+        assert_eq!(
+            path("대통령령", "ID003"),
+            "kr/테스트법/시행령(대통령령)_ID003.md"
+        );
+        // Another type is still free for its first law.
+        assert_eq!(path("각령", "ID005"), "kr/테스트법/시행령(각령).md");
+    }
+
+    #[test]
     fn child_classification_requires_non_bup_law_type() {
         let mut registry = PathRegistry::default();
         let (_, kind) = registry.get_law_path("테스트 시행령", "법률", "");
@@ -869,6 +919,7 @@ mod tests {
                 ..LawMetadata::default()
             },
             articles: vec![Article {
+                text_in_force: String::new(),
                 number: String::from("1"),
                 branch_number: String::new(),
                 kind: String::from("조문"),
@@ -919,6 +970,7 @@ mod tests {
                 ..LawMetadata::default()
             },
             articles: vec![Article {
+                text_in_force: String::new(),
                 number: String::from("1"),
                 branch_number: String::new(),
                 kind: String::new(),
@@ -955,6 +1007,7 @@ mod tests {
                 ..LawMetadata::default()
             },
             articles: vec![Article {
+                text_in_force: String::new(),
                 number: String::from("4"),
                 branch_number: String::from("2"),
                 kind: String::from("조문"),
@@ -1002,6 +1055,7 @@ mod tests {
     #[test]
     fn markdown_renders_non_article_structure_without_article_number_headings() {
         let base_article = |content: &str| Article {
+            text_in_force: String::new(),
             number: String::from("350"),
             branch_number: String::new(),
             kind: String::from("전문"),
@@ -1030,6 +1084,7 @@ mod tests {
                 base_article("제1속 조사 등"),
                 base_article("제1목 통칙"),
                 Article {
+                    text_in_force: String::new(),
                     number: String::from("350"),
                     branch_number: String::new(),
                     kind: String::from("조문"),
@@ -1071,6 +1126,7 @@ mod tests {
             },
             articles: vec![
                 Article {
+                    text_in_force: String::new(),
                     number: String::from("0"),
                     branch_number: String::new(),
                     kind: String::from("전문"),
@@ -1079,6 +1135,7 @@ mod tests {
                     paragraphs: Vec::new(),
                 },
                 Article {
+                    text_in_force: String::new(),
                     number: String::from("0"),
                     branch_number: String::new(),
                     kind: String::from("전문"),
@@ -1087,6 +1144,7 @@ mod tests {
                     paragraphs: Vec::new(),
                 },
                 Article {
+                    text_in_force: String::new(),
                     number: String::from("1"),
                     branch_number: String::new(),
                     kind: String::from("조문"),
