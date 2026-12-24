@@ -533,6 +533,18 @@ fn render_law(
                     lines.push(String::new());
                 }
             }
+
+            // The source indents these lines or puts each one in its own CDATA section. Trim them, so
+            // that Markdown does not show them as code.
+            for line in
+                escape_accidental_markdown_links(&normalize_law_name(&article.text_in_force))
+                    .split('\n')
+                    .map(str::trim)
+                    .filter(|line| !line.is_empty())
+            {
+                lines.push(line.to_owned());
+                lines.push(String::new());
+            }
         }
 
         lines.join("\n")
@@ -907,6 +919,7 @@ mod tests {
                 ..LawMetadata::default()
             },
             articles: vec![Article {
+                text_in_force: String::new(),
                 number: String::from("1"),
                 branch_number: String::new(),
                 kind: String::from("조문"),
@@ -957,6 +970,7 @@ mod tests {
                 ..LawMetadata::default()
             },
             articles: vec![Article {
+                text_in_force: String::new(),
                 number: String::from("1"),
                 branch_number: String::new(),
                 kind: String::new(),
@@ -993,6 +1007,7 @@ mod tests {
                 ..LawMetadata::default()
             },
             articles: vec![Article {
+                text_in_force: String::new(),
                 number: String::from("4"),
                 branch_number: String::from("2"),
                 kind: String::from("조문"),
@@ -1040,6 +1055,7 @@ mod tests {
     #[test]
     fn markdown_renders_non_article_structure_without_article_number_headings() {
         let base_article = |content: &str| Article {
+            text_in_force: String::new(),
             number: String::from("350"),
             branch_number: String::new(),
             kind: String::from("전문"),
@@ -1068,6 +1084,7 @@ mod tests {
                 base_article("제1속 조사 등"),
                 base_article("제1목 통칙"),
                 Article {
+                    text_in_force: String::new(),
                     number: String::from("350"),
                     branch_number: String::new(),
                     kind: String::from("조문"),
@@ -1109,6 +1126,7 @@ mod tests {
             },
             articles: vec![
                 Article {
+                    text_in_force: String::new(),
                     number: String::from("0"),
                     branch_number: String::new(),
                     kind: String::from("전문"),
@@ -1117,6 +1135,7 @@ mod tests {
                     paragraphs: Vec::new(),
                 },
                 Article {
+                    text_in_force: String::new(),
                     number: String::from("0"),
                     branch_number: String::new(),
                     kind: String::from("전문"),
@@ -1125,6 +1144,7 @@ mod tests {
                     paragraphs: Vec::new(),
                 },
                 Article {
+                    text_in_force: String::new(),
                     number: String::from("1"),
                     branch_number: String::new(),
                     kind: String::from("조문"),

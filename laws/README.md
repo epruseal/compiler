@@ -77,6 +77,13 @@ legalize-kr-compiler ../.cache -o ./another.git
 - 기본 공포일 빌드의 commit timestamp는 공포일자 기준 KST `12:00:00`입니다.
 - `1970-01-01` 이전 날짜는 epoch 이전 commit을 피하기 위해 clamp합니다.
 
+## Markdown 본문
+
+나중에 시행될 글이 조문 본문에 있으면 원천은 지금 시행 중인 글을 `조문참고자료`에
+`...까지는 아래의 내용(...)으로 시행됨`으로 적습니다. 이 글은 그 조문의 맨 끝에 줄마다 한 문단으로
+넣습니다. `아래의 내용`과 `시행됨`이 함께 있지 않은 참고자료(개정 연혁, 위헌 결정, 유효기간,
+시행일 안내)는 넣지 않습니다. legalize-pipeline의 `laws/converter.py`와 출력이 같습니다.
+
 ## Markdown Frontmatter
 
 각 법령 Markdown은 YAML frontmatter를 포함합니다.

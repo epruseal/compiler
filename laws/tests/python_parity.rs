@@ -58,6 +58,27 @@ fn law_xml(attachments: &str) -> String {
         <항번호><![CDATA[②]]></항번호>
         <항내용><![CDATA[② 둘째 항이다.]]></항내용>
       </항>
+      <조문참고자료><![CDATA[[본조신설 2023.1.2]]]></조문참고자료>
+    </조문단위>
+    <조문단위>
+      <조문번호>2</조문번호>
+      <조문여부>조문</조문여부>
+      <조문제목><![CDATA[감면]]></조문제목>
+      <조문내용><![CDATA[제2조(감면) 2030년에 시행할 글이다.]]></조문내용>
+      <조문참고자료><![CDATA[[전문개정 2023.1.2]]]>
+		<![CDATA[]]>
+		<![CDATA[[부칙 단서에 따라 2029.12.31까지는 아래의 내용으로 시행됨.]]>
+		<![CDATA[]]>
+		<![CDATA[　< 아 래 >]]>
+		<![CDATA[　제2조(감면) 가·나를 [별표 1](수수료)로 감면한다.]]]></조문참고자료>
+      <항>
+        <항번호><![CDATA[①]]></항번호>
+        <항내용><![CDATA[① 2030년에 시행할 항이다.]]></항내용>
+        <호>
+          <호번호><![CDATA[1.]]></호번호>
+          <호내용><![CDATA[1. 2030년에 시행할 호]]></호내용>
+        </호>
+      </항>
     </조문단위>
     <조문단위>
       <조문번호>2</조문번호>
@@ -193,6 +214,38 @@ fn pipeline_dir() -> Option<PathBuf> {
     candidates
         .into_iter()
         .find(|path| path.join("laws").is_dir())
+}
+
+/// An article whose own text applies later also shows the text in force, after its last paragraph.
+/// Other notes stay out of the document.
+#[test]
+fn article_note_with_the_text_in_force_follows_the_article() {
+    let temp = tempfile::tempdir().unwrap();
+    let cache = write_cache(temp.path(), "");
+    let actual = rust_markdown(temp.path(), &cache, None);
+    assert!(!actual.contains("본조신설"));
+    let expected = "\
+##### 제2조 (감면)
+
+2030년에 시행할 글이다.
+
+**①** 2030년에 시행할 항이다.
+
+  1\\. 2030년에 시행할 호
+
+[전문개정 2023.1.2]
+
+[부칙 단서에 따라 2029.12.31까지는 아래의 내용으로 시행됨.
+
+< 아 래 >
+
+제2조(감면) 가ㆍ나를 \\[별표 1](수수료)로 감면한다.]
+
+##### 제2조의2
+
+삭제 <2024.1.2>
+";
+    assert!(actual.contains(expected), "{actual}");
 }
 
 /// The baseline of §8: without attachments the Python and Rust outputs are the same.
