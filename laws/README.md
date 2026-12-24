@@ -55,7 +55,8 @@ legalize-kr-compiler ../.cache -o ./another.git
    `laws/update.py`.
 4. 경로 충돌 규칙을 적용해 출력 파일 경로를 확정합니다.
    - 같은 structural path를 두 개 이상의 `법령ID`가 공유할 때만 qualified
-     suffix(`법률(법률).md`)가 붙습니다.
+     suffix(`법률(법률).md`)가 붙습니다. 그 경로도 다른 법령이 쓰고 있으면
+     `법률(법률)_<법령ID>.md`를 씁니다(#59). legalize-pipeline의 매일 수집과 같은 이름입니다.
    - 정렬 결과 **먼저 오는 entry가 canonical(`법률.md`)**이 되는 first-write-wins.
      이 때문에 (3)의 4-튜플 정렬이 canonical 경로 선택의 tiebreaker가 됩니다.
      정렬 키가 달라지면 canonical/qualified 배정이 뒤집혀 git history의
