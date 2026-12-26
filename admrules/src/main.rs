@@ -166,6 +166,8 @@ struct Admrule {
     attachments: Vec<Attachment>,
     /// Body text.
     body: String,
+    /// Non-empty addenda in source order. They are not body text.
+    addenda: Vec<String>,
 }
 
 impl Admrule {
@@ -1182,6 +1184,10 @@ fn parse_admrule(raw: &[u8], fallback_serial: &str) -> Result<Admrule> {
         current_status: first(&fields, &["현행여부"]).unwrap_or("").to_string(),
         attachments,
         body,
+        addenda: fields
+            .get("부칙내용")
+            .map(|values| values.iter().map(|value| nfc(value)).collect())
+            .unwrap_or_default(),
     })
 }
 
@@ -2175,7 +2181,14 @@ fn render_markdown_resolved(rule: &Admrule, resolutions: Option<&[Resolution]>) 
     } else {
         escape_accidental_markdown_links(rule.body.trim())
     };
-    let body = render_structured_body(&rule.name, &body);
+    let mut body = render_structured_body(&rule.name, &body);
+    if !rule.addenda.is_empty() {
+        body.push_str("\n\n## 부칙");
+        for addendum in &rule.addenda {
+            body.push_str("\n\n");
+            body.push_str(&escape_accidental_markdown_links(addendum));
+        }
+    }
     let original_ministry = if rule.original_ministry.is_empty() {
         String::new()
     } else {
