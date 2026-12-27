@@ -11,6 +11,7 @@ use anyhow::{Context, Result, bail, ensure};
 use quick_xml::Reader;
 use quick_xml::events::Event;
 use regex::Regex;
+use serde::ser::{SerializeMap, SerializeSeq};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -149,6 +150,13 @@ impl SnapshotCache {
     }
 }
 
+/// Where a build committed a body. The reference `Value` takes much more memory, so the plan makes
+/// it only when a revision needs it.
+struct CommittedBody {
+    commit: [u8; 20],
+    blob: [u8; 20],
+}
+
 /// Full source index with date-specific ordering.
 pub struct DatePlan {
     dataset: String,
@@ -158,7 +166,8 @@ pub struct DatePlan {
     source_revision: Vec<usize>,
     source_occurrence: Vec<usize>,
     snapshots: Vec<Value>,
-    bodies: BTreeMap<(String, String), Value>,
+    /// Committed bodies by path and SHA-256.
+    bodies: BTreeMap<(String, String), CommittedBody>,
     /// SHA-256 of each source Markdown when a renderer already computed it; empty otherwise.
     markdown_hashes: Vec<String>,
     /// Source copies left out of the index because they could not be parsed (`{file, error}`).
@@ -8680,11 +8689,22 @@ impl DatePlan {
         commit: [u8; 20],
     ) {
         self.bodies
-            .entry((path.to_owned(), sha256.clone()))
-            .or_insert_with(|| {
-                json!({"kind": "git", "commit_sha": hex(&commit), "path": path,
-            "blob_sha": hex(&blob_sha), "sha256": sha256})
+            .entry((path.to_owned(), sha256))
+            .or_insert(CommittedBody {
+                commit,
+                blob: blob_sha,
             });
+    }
+
+    /// The reference to a committed body, when the build committed it at `path`.
+    fn git_body(&self, path: String, sha256: String) -> Option<Value> {
+        let key = (path, sha256);
+        let body = self.bodies.get(&key)?;
+        let (path, sha256) = key;
+        Some(
+            json!({"kind": "git", "commit_sha": hex(&body.commit), "path": path,
+            "blob_sha": hex(&body.blob), "sha256": sha256}),
+        )
     }
 
     /// Renders the mode-specific body without changing the default body.
@@ -8945,7 +8965,7 @@ impl DatePlan {
         } else {
             revision.canonical_path.clone()
         };
-        revision.body = self.bodies.get(&(path, hash)).cloned().unwrap_or_else(|| {
+        revision.body = self.git_body(path, hash).unwrap_or_else(|| {
             let content = self.replay_body(source).unwrap();
             json!({"kind":"inline", "text":String::from_utf8(content.clone()).unwrap(), "sha256":sha256(&content)})
         });
@@ -9136,7 +9156,7 @@ impl DatePlan {
         path: &Path,
         manifest: Value,
     ) -> Result<()> {
-        let (bytes, _) = self.prepare_publication(output, head, manifest)?;
+        let (index, _) = self.prepare_publication(output, head, manifest)?;
         let mut temporary = path.as_os_str().to_os_string();
         temporary.push(format!(".tmp.{}", std::process::id()));
         let temporary = PathBuf::from(temporary);
@@ -9146,7 +9166,7 @@ impl DatePlan {
             .open(&temporary)
             .with_context(|| format!("cannot stage date index {}", path.display()))?;
         let result = (|| -> Result<()> {
-            file.write_all(&bytes)?;
+            index.write(&mut file)?;
             file.sync_all()?;
             fs::rename(&temporary, path)
                 .with_context(|| format!("cannot publish date index {}", path.display()))?;
@@ -9179,7 +9199,7 @@ impl DatePlan {
         manifest: Value,
         hook: impl Fn(&str) -> Result<()>,
     ) -> Result<()> {
-        let (bytes, diagnostic) =
+        let (index, diagnostic) =
             match self.prepare_publication(Some(&staged.owned), head, manifest) {
                 Ok(value) => value,
                 Err(error) => {
@@ -9194,13 +9214,7 @@ impl DatePlan {
                 }
             };
         let diagnostic = diagnostic.context("missing enforcement diagnostic")?;
-        place_enforcement(
-            staged,
-            path,
-            &diagnostic,
-            |file| Ok(file.write_all(&bytes)?),
-            hook,
-        )
+        place_enforcement(staged, path, &diagnostic, |file| index.write(file), hook)
     }
 
     fn prepare_publication(
@@ -9208,7 +9222,7 @@ impl DatePlan {
         output: Option<&Path>,
         head: &str,
         mut manifest: Value,
-    ) -> Result<(Vec<u8>, Option<Vec<u8>>)> {
+    ) -> Result<(IndexFile, Option<Vec<u8>>)> {
         self.validate_occurrences()?;
         let is_enforcement = self.basis == "enforcement";
         let admrule_default = self.dataset == "admrules" && !is_enforcement;
@@ -9270,8 +9284,8 @@ impl DatePlan {
             } else {
                 self.sources[source_index].canonical_path.clone()
             };
-            let body = match self.bodies.get(&(path_key, hash.clone())) {
-                Some(body) => body.clone(),
+            let body = match self.git_body(path_key, hash.clone()) {
+                Some(body) => body,
                 None => {
                     ensure!(
                         !(known.is_some() && content.is_empty()),
@@ -9309,12 +9323,96 @@ impl DatePlan {
             None
         };
         manifest["date_index"] = json!({"schema_version":1, "basis":self.basis, "dataset":self.dataset, "head_commit_sha":head,
-            "revisions":self.revisions, "snapshots":self.snapshots, "unparsable":self.unparsable});
+            "revisions":null, "snapshots":self.snapshots, "unparsable":self.unparsable});
         if let Some(ledger) = &self.llm {
             manifest["date_index"]["schema_version"] = json!(2);
             manifest["date_index"]["llm_ledger"] = ledger.clone();
         }
-        Ok((serde_json::to_vec_pretty(&manifest)?, diagnostic))
+        let index = IndexFile {
+            manifest,
+            revisions: self.revisions,
+        };
+        Ok((index, diagnostic))
+    }
+}
+
+/// The date index file before it is written. It writes the revisions one at a time, because the
+/// JSON of all revisions does not fit in memory together with the revisions.
+struct IndexFile {
+    /// The file value with null in place of the revisions.
+    manifest: Value,
+    revisions: Vec<Revision>,
+}
+
+impl IndexFile {
+    /// Writes the bytes that `to_vec_pretty` gives for the complete file value.
+    fn write(&self, out: impl Write) -> Result<()> {
+        let mut out = std::io::BufWriter::new(out);
+        let revisions = Revisions(&self.revisions);
+        let index = Substituted {
+            value: &self.manifest["date_index"],
+            key: "revisions",
+            with: &revisions,
+        };
+        let file = Substituted {
+            value: &self.manifest,
+            key: "date_index",
+            with: &index,
+        };
+        serde_json::to_writer_pretty(&mut out, &file)?;
+        Ok(out.flush()?)
+    }
+
+    #[cfg(test)]
+    fn bytes(&self) -> Vec<u8> {
+        let mut bytes = Vec::new();
+        self.write(&mut bytes).unwrap();
+        bytes
+    }
+}
+
+/// Serializes the revisions through `Value`, which sorts the keys of each revision.
+struct Revisions<'a>(&'a [Revision]);
+
+impl Serialize for Revisions<'_> {
+    fn serialize<S: serde::Serializer>(
+        &self,
+        serializer: S,
+    ) -> std::result::Result<S::Ok, S::Error> {
+        let mut list = serializer.serialize_seq(Some(self.0.len()))?;
+        for revision in self.0 {
+            let value = serde_json::to_value(revision).map_err(serde::ser::Error::custom)?;
+            list.serialize_element(&value)?;
+        }
+        list.end()
+    }
+}
+
+/// Serializes the object `value` with `with` as the value of `key`.
+struct Substituted<'a, T> {
+    value: &'a Value,
+    key: &'a str,
+    with: &'a T,
+}
+
+impl<T: Serialize> Serialize for Substituted<'_, T> {
+    fn serialize<S: serde::Serializer>(
+        &self,
+        serializer: S,
+    ) -> std::result::Result<S::Ok, S::Error> {
+        let object = self
+            .value
+            .as_object()
+            .ok_or_else(|| serde::ser::Error::custom("the date index is not an object"))?;
+        let mut map = serializer.serialize_map(Some(object.len()))?;
+        for (key, value) in object {
+            if key == self.key {
+                map.serialize_entry(key, self.with)?;
+            } else {
+                map.serialize_entry(key, value)?;
+            }
+        }
+        map.end()
     }
 }
 
@@ -17508,7 +17606,8 @@ mod tests {
 
     /// The manifest text of the plan and the first revision object of its index.
     fn manifest_revision(plan: DatePlan) -> (String, Value) {
-        let (bytes, _) = plan.prepare_publication(None, "head", json!({})).unwrap();
+        let (index, _) = plan.prepare_publication(None, "head", json!({})).unwrap();
+        let bytes = index.bytes();
         let manifest: Value = serde_json::from_slice(&bytes).unwrap();
         let revision = manifest["date_index"]["revisions"][0].clone();
         (String::from_utf8(bytes).unwrap(), revision)
@@ -21247,10 +21346,10 @@ mod repeal_revival_tests {
             "{tree}"
         );
         assert!(tree.contains(".legalize/candidates/"), "{tree}");
-        let (bytes, _) = plan
+        let (index, _) = plan
             .prepare_publication(Some(&staged.owned), &head, json!({}))
             .unwrap();
-        let manifest: Value = serde_json::from_slice(&bytes).unwrap();
+        let manifest: Value = serde_json::from_slice(&index.bytes()).unwrap();
         let revision = manifest["date_index"]["revisions"]
             .as_array()
             .unwrap()
@@ -21276,7 +21375,8 @@ mod repeal_revival_tests {
     fn real_43220_default_basis_keeps_the_revision_as_it_was() {
         let sources = real_43220();
         let plan = plan_of("admrules", &sources, false);
-        let (bytes, _) = plan.prepare_publication(None, "head", json!({})).unwrap();
+        let (index, _) = plan.prepare_publication(None, "head", json!({})).unwrap();
+        let bytes = index.bytes();
         let manifest: Value = serde_json::from_slice(&bytes).unwrap();
         assert_eq!(manifest["date_index"]["basis"], "promulgation");
         let index = manifest["date_index"]["revisions"]
