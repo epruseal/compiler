@@ -2118,7 +2118,8 @@ fn parse_deleted_article(line: &str) -> Option<(&str, &str)> {
     let (number, rest) = take_digits(rest)?;
     let rest = rest.strip_prefix('조')?;
     let (branch, rest) = take_optional_branch(rest);
-    if rest.trim() == "삭제" {
+    // The Python pipeline requires a space here. A line without it stays as text.
+    if rest.starts_with(char::is_whitespace) && rest.trim() == "삭제" {
         Some((number, branch))
     } else {
         None

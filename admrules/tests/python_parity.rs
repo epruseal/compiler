@@ -480,6 +480,48 @@ fn xml_references_and_unicode_article_numbers_match_python() {
     assert_eq!(fs::read_to_string(output.join(path)).unwrap(), expected);
 }
 
+/// Only a deleted article with a space before `삭제` becomes a heading (pipeline#247). The expected
+/// text does not come from Python, so an equal error on both sides fails too.
+#[test]
+fn deleted_article_needs_a_space_and_matches_python() {
+    assert!(pipeline_dir().is_some(), "Python pipeline required");
+    let temp = tempfile::tempdir().unwrap();
+    for (index, (line, expected)) in [
+        ("제88조삭제", "제88조삭제"),
+        ("제88조의2삭제", "제88조의2삭제"),
+        ("제88조의 삭제", "제88조의 삭제"),
+        ("제88조 삭제한다", "제88조 삭제한다"),
+        ("제88조 삭제", "##### 제88조\n\n삭제"),
+        ("제88조의2 삭제", "##### 제88조의2\n\n삭제"),
+        ("제88조\u{3000}삭제\u{3000}", "##### 제88조\n\n삭제"),
+        ("제88조의2\u{a0}\t삭제", "##### 제88조의2\n\n삭제"),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let xml = SAMPLE_XML.replace("제1조 목적", line);
+        let cache = temp.path().join(format!("cache{index}"));
+        let output = temp.path().join(format!("out{index}"));
+        fs::create_dir(&cache).unwrap();
+        fs::write(cache.join("123.xml"), &xml).unwrap();
+        let status = Command::new(env!("CARGO_BIN_EXE_admrule-kr-compiler"))
+            .arg(&cache)
+            .arg("-o")
+            .arg(&output)
+            .arg("--tree")
+            .status()
+            .unwrap();
+        assert!(status.success());
+        let (path, reference) = python_reference(&xml);
+        let actual = fs::read_to_string(output.join(path)).unwrap();
+        assert!(
+            actual.contains(&format!("\n\n# 공공데이터 관리지침\n\n{expected}\n")),
+            "{line:?}: {actual}"
+        );
+        assert_eq!(actual, reference, "{line:?}");
+    }
+}
+
 #[test]
 fn snapshot_path_swaps_preserve_both_identities_in_bare_repository() {
     let pipeline = pipeline_dir().expect("Python pipeline required for snapshot parity");
