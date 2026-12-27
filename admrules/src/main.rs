@@ -1,7 +1,7 @@
 //! Compile cached law.go.kr administrative-rule XML into a bare Git repository.
 
 use std::cell::RefCell;
-use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
@@ -284,14 +284,7 @@ fn run(cli: Cli) -> Result<()> {
         let (entries, snapshot_applied) =
             render_admrule_entries_with_snapshot(&cli.cache_dir, cli.limit, attachments)?;
         let destination = DatePlan::check_destination(&cli.output, None, false)?;
-        let skipped = SkippedSources::default();
-        let mut dates = DatePlan::from_sources(
-            "admrules",
-            false,
-            date_sources(&cli.cache_dir, cli.limit, skipped.clone(), attachments)?,
-            false,
-        )?;
-        record_skipped(&mut dates, &skipped);
+        let dates = plan_dates(&cli.cache_dir, cli.limit, &entries, attachments, false)?;
         // The old index goes only after the tree is written, so a failed write keeps it.
         write_tree(&entries, &cli.output, attachments)?;
         DatePlan::discard_stale_index(&destination)?;
@@ -341,24 +334,7 @@ fn compile_bare_repo_with_manifest(
         );
     }
     let destination = DatePlan::check_destination(output, manifest, false)?;
-    let skipped = SkippedSources::default();
-    // The index refers to a committed body, so the plan keeps only the hash of its text.
-    let committed: HashSet<(&str, [u8; 20])> = entries
-        .iter()
-        .filter(|entry| !entry.snapshot && !entry.delete_only)
-        .map(|entry| (entry.path.as_str(), entry.blob))
-        .collect();
-    let sources = date_sources(cache_dir, limit, skipped.clone(), attachments)?.map(|source| {
-        let mut source = source?;
-        let prepared = Prepared::resolve("admrules", &source).with_markdown_hash(&source.markdown);
-        if committed.contains(&(source.canonical_path.as_str(), blob_id(&source.markdown))) {
-            source.markdown = Vec::new();
-        }
-        Ok((source, prepared))
-    });
-    let mut dates = DatePlan::from_prepared("admrules", false, sources)?;
-    drop(committed);
-    record_skipped(&mut dates, &skipped);
+    let mut dates = plan_dates(cache_dir, limit, &entries, attachments, true)?;
 
     ensure!(
         limit.is_some() || cache_dir.join("current_snapshot.json").is_file(),
@@ -610,6 +586,61 @@ fn record_skipped(dates: &mut DatePlan, skipped: &SkippedSources) {
     }
 }
 
+/// Plans the dates of the sources that `entries` plans. The sources are read again here, so a
+/// source that is not as planned is an error. Otherwise the index and the output could disagree.
+///
+/// When the build commits the bodies, the index refers to a committed body. The plan then keeps
+/// only the hash of its text.
+fn plan_dates(
+    cache: &Path,
+    limit: Option<usize>,
+    entries: &[ImportEntry],
+    attachments: Option<&AttachmentStore>,
+    commits_bodies: bool,
+) -> Result<DatePlan> {
+    let mut planned: HashMap<&Path, &ImportEntry> = entries
+        .iter()
+        .filter(|entry| !entry.snapshot)
+        .map(|entry| (entry.source.as_path(), entry))
+        .collect();
+    let skipped = SkippedSources::default();
+    let sources = date_sources(cache, limit, skipped.clone(), attachments)?.map(|source| {
+        let mut source = source?;
+        let prepared = Prepared::resolve("admrules", &source).with_markdown_hash(&source.markdown);
+        let path = cache.join(&source.source_path);
+        match planned.remove(path.as_path()) {
+            Some(entry) => {
+                ensure_unchanged(
+                    source.repeal == entry.delete_only && blob_id(&source.markdown) == entry.blob,
+                    &path,
+                )?;
+                if commits_bodies && !entry.delete_only && source.canonical_path == entry.path {
+                    source.markdown = Vec::new();
+                }
+            }
+            // The entries leave out only an archived copy that an active copy shadows.
+            None => ensure_unchanged(path.starts_with(cache.join("retired")), &path)?,
+        }
+        Ok((source, prepared))
+    });
+    let mut dates = DatePlan::from_prepared("admrules", false, sources)?;
+    if let Some(path) = planned.keys().min() {
+        ensure_unchanged(false, path)?;
+    }
+    record_skipped(&mut dates, &skipped);
+    Ok(dates)
+}
+
+/// Stops the build when a source is not as it was during the planning.
+fn ensure_unchanged(unchanged: bool, source: &Path) -> Result<()> {
+    ensure!(
+        unchanged,
+        "source changed during the build: {}",
+        source.display()
+    );
+    Ok(())
+}
+
 /// Collects active and archived occurrences without source-current correction.
 ///
 /// An archived copy with the same name as an active copy was never read by the original build.
@@ -771,11 +802,7 @@ impl ImportEntry {
     fn render(&self, attachments: Option<&AttachmentStore>) -> Result<Vec<u8>> {
         let (_, rule) = load_admrule(&self.source, file_stem(&self.source))?;
         let content = render_markdown_with(&rule, attachments)?.into_bytes();
-        ensure!(
-            blob_id(&content) == self.blob,
-            "source changed during the build: {}",
-            self.source.display()
-        );
+        ensure_unchanged(blob_id(&content) == self.blob, &self.source)?;
         Ok(content)
     }
 }
@@ -1116,6 +1143,8 @@ fn write_tree(
             }
             continue;
         }
+        // A body that cannot be rendered again must not cost the previous document.
+        let content = entry.render(attachments)?;
         if let Some(previous_path) = &entry.previous_path {
             let previous = output.join(previous_path);
             if previous.exists() {
@@ -1127,7 +1156,7 @@ fn write_tree(
         if let Some(parent) = target.parent() {
             fs::create_dir_all(parent)?;
         }
-        fs::write(&target, entry.render(attachments)?)?;
+        fs::write(&target, content)?;
     }
     eprintln!("written {} admrule markdown files", entries.len());
     Ok(())
@@ -3328,6 +3357,63 @@ mod tests {
             error.contains("source changed during the build") && error.contains("100.xml"),
             "{error}"
         );
+    }
+
+    #[test]
+    fn date_plan_rejects_sources_that_are_not_as_planned() {
+        let temp = tempfile::tempdir().unwrap();
+        let cache = temp.path();
+        let repeal = revision("200", "폐지", "폐지 본문");
+        let restore = || {
+            fs::write(cache.join("100.xml"), revision("100", "제정", "처음 본문")).unwrap();
+            fs::write(cache.join("200.xml"), &repeal).unwrap();
+        };
+        restore();
+        let entries = render_admrule_entries(cache, None, None).unwrap();
+        let plan = |commits| plan_dates(cache, None, &entries, None, commits).map(|_| ());
+        plan(true).unwrap();
+        plan(false).unwrap();
+
+        let changed = [
+            ("200.xml", Some(revision("200", "일부개정", "폐지 본문"))),
+            ("200.xml", Some(revision("200", "폐지", "바뀐 본문"))),
+            ("100.xml", Some(revision("100", "제정", "바뀐 본문"))),
+            ("200.xml", None),
+            ("300.xml", Some(revision("300", "일부개정", "새 본문"))),
+        ];
+        for (file, xml) in changed {
+            restore();
+            match &xml {
+                Some(xml) => fs::write(cache.join(file), xml).unwrap(),
+                None => fs::remove_file(cache.join(file)).unwrap(),
+            }
+            for commits in [true, false] {
+                let error = plan(commits).unwrap_err().to_string();
+                assert!(
+                    error.contains("source changed during the build") && error.contains(file),
+                    "{file}: {error}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn tree_keeps_the_previous_document_when_a_source_changed() {
+        let temp = tempfile::tempdir().unwrap();
+        let cache = temp.path().join("cache");
+        let output = temp.path().join("out");
+        fs::create_dir(&cache).unwrap();
+        let renamed =
+            |body: &str| revision("200", "일부개정", body).replace("테스트 고시", "새 이름 고시");
+        fs::write(cache.join("100.xml"), revision("100", "제정", "처음 본문")).unwrap();
+        fs::write(cache.join("200.xml"), renamed("둘째 본문")).unwrap();
+        let entries = render_admrule_entries(&cache, None, None).unwrap();
+        fs::write(cache.join("200.xml"), renamed("바뀐 본문")).unwrap();
+
+        write_tree(&entries, &output, None).unwrap_err();
+
+        assert!(output.join(&entries[0].path).exists());
+        assert_ne!(entries[0].path, entries[1].path);
     }
 
     #[test]
