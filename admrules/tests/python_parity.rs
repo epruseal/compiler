@@ -86,6 +86,124 @@ fn fixture_matches_python_pipeline_converter() {
     assert_eq!(actual_markdown, expected_markdown);
 }
 
+/// Adds an addenda element to a rule, as the source writes it.
+fn with_addenda(xml: &str, texts: &[&str]) -> String {
+    let items: String = texts
+        .iter()
+        .map(|text| {
+            format!(
+                "<부칙공포일자>20240101</부칙공포일자><부칙공포번호>1</부칙공포번호><부칙내용><![CDATA[{text}]]></부칙내용>"
+            )
+        })
+        .collect();
+    xml.replace(
+        "</AdmRulService>",
+        &format!("<부칙>\n{items}</부칙></AdmRulService>"),
+    )
+}
+
+/// The addenda follow the body without a change to their text (pipeline#247). The expected text
+/// does not come from Python, so an equal error on both sides fails too.
+#[test]
+fn addenda_follow_the_body_and_match_python() {
+    let pipeline = pipeline_dir().expect("Python pipeline required");
+    assert!(pipeline.join("admrules").is_dir());
+    let body = "<조문내용>제1조 목적</조문내용>";
+    let links = "<첨부파일><첨부파일명>원문.pdf</첨부파일명><첨부파일링크>/LSW/flDownload.do?flSeq=1</첨부파일링크></첨부파일></AdmRulService>";
+    let no_body = SAMPLE_XML.replace(body, "");
+    let attachment_only = no_body.replace("</AdmRulService>", links);
+    let notice = "본문은 국가법령정보센터 원문 또는 첨부파일을 참조하세요.";
+    let regular = "\n\n제1조 목적\n";
+    let cases: [(&str, &str, &[&str], String); 11] = [
+        (
+            "one",
+            SAMPLE_XML,
+            &["부칙 <제1호, 2024. 1. 1.>\n이 고시는 발령한 날부터 시행한다.\n"],
+            format!("{regular}\n## 부칙\n\n부칙 <제1호, 2024. 1. 1.>\n이 고시는 발령한 날부터 시행한다.\n"),
+        ),
+        (
+            "source order",
+            SAMPLE_XML,
+            &["부칙 (2024. 1. 1.)", "부칙 (2020. 1. 1.)", "부칙 (2020. 1. 1.)"],
+            format!("{regular}\n## 부칙\n\n부칙 (2024. 1. 1.)\n\n부칙 (2020. 1. 1.)\n\n부칙 (2020. 1. 1.)\n"),
+        ),
+        (
+            "empty text",
+            SAMPLE_XML,
+            &["", " \n\u{3000}", "\n  부칙\n"],
+            format!("{regular}\n## 부칙\n\n부칙\n"),
+        ),
+        ("only empty text", SAMPLE_XML, &["", " \n"], regular.into()),
+        (
+            "no structure",
+            SAMPLE_XML,
+            &["부칙\n제1조(시행일) ① 시행한다.\n\n  1. 첫째\n    가. 둘째\n제1장 총칙"],
+            format!("{regular}\n## 부칙\n\n부칙\n제1조(시행일) ① 시행한다.\n\n  1. 첫째\n    가. 둘째\n제1장 총칙\n"),
+        ),
+        (
+            "table with CR LF",
+            SAMPLE_XML,
+            &["부칙\n┌─┐\r\n│ 가 │\r\n└─┘"],
+            format!("{regular}\n## 부칙\n\n부칙\n┌─┐\n│ 가 │\n└─┘\n"),
+        ),
+        (
+            // A link does not go from one addendum to the next.
+            "links",
+            SAMPLE_XML,
+            &["[별표 3](일반직등)과 [법령](https://example.test)", "부칙 [별표", "](둘째) [가](", "나)"],
+            format!("{regular}\n## 부칙\n\n\\[별표 3](일반직등)과 [법령](https://example.test)\n\n부칙 [별표\n\n](둘째) [가](\n\n나)\n"),
+        ),
+        (
+            "decomposed Hangul",
+            SAMPLE_XML,
+            &["\u{1107}\u{116e}\u{110e}\u{1175}\u{11a8}"],
+            format!("{regular}\n## 부칙\n\n부칙\n"),
+        ),
+        (
+            "same text as the body",
+            SAMPLE_XML,
+            &["제1조 목적"],
+            format!("{regular}\n## 부칙\n\n제1조 목적\n"),
+        ),
+        (
+            "no body",
+            &no_body,
+            &["부칙 <제1호>"],
+            format!("본문출처: 'parsing-failed'|\n\n{notice}\n\n## 부칙\n\n부칙 <제1호>\n"),
+        ),
+        (
+            "attachment only",
+            &attachment_only,
+            &["부칙 <제1호>"],
+            "본문출처: 'attachment-only'|\n\n<https://www.law.go.kr/LSW/flDownload.do?flSeq=1>\n\n## 부칙\n\n부칙 <제1호>\n".into(),
+        ),
+    ];
+    for (name, source, texts, expected) in cases {
+        let xml = with_addenda(source, texts);
+        let temp = tempfile::tempdir().unwrap();
+        let (cache, output) = (temp.path().join("cache"), temp.path().join("out"));
+        fs::create_dir(&cache).unwrap();
+        fs::write(cache.join("123.xml"), &xml).unwrap();
+        let status = Command::new(env!("CARGO_BIN_EXE_admrule-kr-compiler"))
+            .arg(&cache)
+            .arg("-o")
+            .arg(&output)
+            .arg("--tree")
+            .status()
+            .unwrap();
+        assert!(status.success(), "{name}");
+        let files = tree_files(&output);
+        assert_eq!(files.len(), 1, "{name}");
+        let actual = &files[0].1;
+        let (field, end) = expected
+            .split_once('|')
+            .unwrap_or(("본문출처: 'api-text'", &expected));
+        assert!(actual.contains(field), "{name}: {actual}");
+        assert!(actual.ends_with(end), "{name}: {actual}");
+        assert_eq!(actual, &python_reference(&xml).1, "{name}");
+    }
+}
+
 fn python_reference(xml: &str) -> (String, String) {
     let pipeline = pipeline_dir().expect("legalize-pipeline checkout is required");
     let script = r#"
@@ -362,6 +480,48 @@ fn xml_references_and_unicode_article_numbers_match_python() {
     assert_eq!(fs::read_to_string(output.join(path)).unwrap(), expected);
 }
 
+/// Only a deleted article with a space before `삭제` becomes a heading (pipeline#247). The expected
+/// text does not come from Python, so an equal error on both sides fails too.
+#[test]
+fn deleted_article_needs_a_space_and_matches_python() {
+    assert!(pipeline_dir().is_some(), "Python pipeline required");
+    let temp = tempfile::tempdir().unwrap();
+    for (index, (line, expected)) in [
+        ("제88조삭제", "제88조삭제"),
+        ("제88조의2삭제", "제88조의2삭제"),
+        ("제88조의 삭제", "제88조의 삭제"),
+        ("제88조 삭제한다", "제88조 삭제한다"),
+        ("제88조 삭제", "##### 제88조\n\n삭제"),
+        ("제88조의2 삭제", "##### 제88조의2\n\n삭제"),
+        ("제88조\u{3000}삭제\u{3000}", "##### 제88조\n\n삭제"),
+        ("제88조의2\u{a0}\t삭제", "##### 제88조의2\n\n삭제"),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let xml = SAMPLE_XML.replace("제1조 목적", line);
+        let cache = temp.path().join(format!("cache{index}"));
+        let output = temp.path().join(format!("out{index}"));
+        fs::create_dir(&cache).unwrap();
+        fs::write(cache.join("123.xml"), &xml).unwrap();
+        let status = Command::new(env!("CARGO_BIN_EXE_admrule-kr-compiler"))
+            .arg(&cache)
+            .arg("-o")
+            .arg(&output)
+            .arg("--tree")
+            .status()
+            .unwrap();
+        assert!(status.success());
+        let (path, reference) = python_reference(&xml);
+        let actual = fs::read_to_string(output.join(path)).unwrap();
+        assert!(
+            actual.contains(&format!("\n\n# 공공데이터 관리지침\n\n{expected}\n")),
+            "{line:?}: {actual}"
+        );
+        assert_eq!(actual, reference, "{line:?}");
+    }
+}
+
 #[test]
 fn snapshot_path_swaps_preserve_both_identities_in_bare_repository() {
     let pipeline = pipeline_dir().expect("Python pipeline required for snapshot parity");
@@ -452,9 +612,13 @@ fn selected_body_loss_is_rejected_by_both_compilers() {
     let temp = tempfile::tempdir().unwrap();
     let cache = temp.path().join("cache");
     fs::create_dir(&cache).unwrap();
+    // Addenda are not body text, so they do not hide the loss.
     fs::write(
         cache.join("123.xml"),
-        SAMPLE_XML.replace("<조문내용>제1조 목적</조문내용>", ""),
+        with_addenda(
+            &SAMPLE_XML.replace("<조문내용>제1조 목적</조문내용>", ""),
+            &["부칙 <제1호>"],
+        ),
     )
     .unwrap();
     fs::write(
@@ -503,6 +667,7 @@ fn attachment_only_source_preserves_links_and_satisfies_body_requirement() {
 <첨부파일명>원문.hwpx</첨부파일명><첨부파일링크>/LSW/flDownload.do?flSeq=2</첨부파일링크>
 </첨부파일></AdmRulService>"#,
         );
+    let xml = with_addenda(&xml, &["부칙 <제1호>"]);
     fs::write(cache.join("123.xml"), &xml).unwrap();
     fs::write(
         cache.join("current_snapshot.json"),
@@ -729,6 +894,10 @@ fn attachment_rendering_matches_python_pipeline_converter() {
         .replace("flSeq=2<", &format!("flSeq={FETCH_FAILED}<"))
         .replace("flSeq=3<", &format!("flSeq={CONVERT_FAILED}<"))
         .replace(
+            "</AdmRulService>",
+            "<부칙><부칙내용>부칙 &lt;제1호&gt;</부칙내용></부칙></AdmRulService>",
+        )
+        .replace(
             "  </별표>",
             &format!(
                 "    <별표단위><별표번호>0002</별표번호><별표구분>별표</별표구분><별표제목> </별표제목><별표서식파일링크>{}</별표서식파일링크></별표단위>\n    <별표단위><별표번호>0003</별표번호><별표구분>별표</별표구분><별표제목><![CDATA[줄\r\n바꿈\t]]></별표제목><별표서식PDF파일링크>{}</별표서식PDF파일링크></별표단위>\n    <별표단위><별표번호>0004</별표번호><별표서식파일링크>{}</별표서식파일링크></별표단위>\n    <별표단위><별표번호>0005</별표번호><별표서식파일링크>{LINK_ERROR}</별표서식파일링크></별표단위>\n  </별표>",
@@ -770,6 +939,12 @@ fn attachment_rendering_matches_python_pipeline_converter() {
         assert_eq!(files.len(), 1, "{name}: {files:?}");
         let actual = &files[0].1;
         assert!(actual.contains("\n## 첨부\n"), "{name}: {actual}");
+        // The addenda come before the attachments (pipeline#247).
+        assert_eq!(
+            actual.contains("\n\n## 부칙\n\n부칙 <제1호>\n\n## 첨부\n"),
+            name == "regular",
+            "{name}: {actual}"
+        );
         assert_eq!(
             actual,
             &python_reference_with_attachments(&xml, &attachments),

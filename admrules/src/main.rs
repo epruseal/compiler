@@ -1,7 +1,7 @@
 //! Compile cached law.go.kr administrative-rule XML into a bare Git repository.
 
 use std::cell::RefCell;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
@@ -11,12 +11,13 @@ use anyhow::{Context, Result, ensure};
 use clap::Parser;
 use git_writer::attachments::{AttachmentStore, FieldValue, Resolution};
 use git_writer::date_index::{
-    DatePlan, EnforcementBuild, ListedSource, RunRecord, SourceRevision, build_enforcement, sha256,
+    DatePlan, EnforcementBuild, ListedSource, Prepared, RunRecord, SourceRevision,
+    build_enforcement, sha256,
 };
 use git_writer::llm_ledger::LlmLedger;
 use git_writer::{
-    BareRepoWriter, GitTimestampKst, PreparedBlob, RepoPathBuf, escape_accidental_markdown_links,
-    hex, precompute_blob,
+    BareRepoWriter, GitTimestampKst, PreparedBlob, RepoPathBuf, blob_id,
+    escape_accidental_markdown_links, hex, precompute_blob,
 };
 use quick_xml::Reader;
 use quick_xml::events::Event;
@@ -166,6 +167,8 @@ struct Admrule {
     attachments: Vec<Attachment>,
     /// Body text.
     body: String,
+    /// Non-empty addenda in source order. They are not body text.
+    addenda: Vec<String>,
 }
 
 impl Admrule {
@@ -281,16 +284,9 @@ fn run(cli: Cli) -> Result<()> {
         let (entries, snapshot_applied) =
             render_admrule_entries_with_snapshot(&cli.cache_dir, cli.limit, attachments)?;
         let destination = DatePlan::check_destination(&cli.output, None, false)?;
-        let skipped = SkippedSources::default();
-        let mut dates = DatePlan::from_sources(
-            "admrules",
-            false,
-            date_sources(&cli.cache_dir, cli.limit, skipped.clone(), attachments)?,
-            false,
-        )?;
-        record_skipped(&mut dates, &skipped);
+        let dates = plan_dates(&cli.cache_dir, cli.limit, &entries, attachments, false)?;
         // The old index goes only after the tree is written, so a failed write keeps it.
-        write_tree(&entries, &cli.output)?;
+        write_tree(&entries, &cli.output, attachments)?;
         DatePlan::discard_stale_index(&destination)?;
         dates.publish(
             None,
@@ -338,14 +334,7 @@ fn compile_bare_repo_with_manifest(
         );
     }
     let destination = DatePlan::check_destination(output, manifest, false)?;
-    let skipped = SkippedSources::default();
-    let mut dates = DatePlan::from_sources(
-        "admrules",
-        false,
-        date_sources(cache_dir, limit, skipped.clone(), attachments)?,
-        false,
-    )?;
-    record_skipped(&mut dates, &skipped);
+    let mut dates = plan_dates(cache_dir, limit, &entries, attachments, true)?;
 
     ensure!(
         limit.is_some() || cache_dir.join("current_snapshot.json").is_file(),
@@ -369,11 +358,12 @@ fn compile_bare_repo_with_manifest(
             )?;
             continue;
         }
-        let (blob_sha, compressed_blob) = precompute_blob(&entry.content);
+        let content = entry.render(attachments)?;
+        let (blob_sha, compressed_blob) = precompute_blob(&content);
         if let Some(previous_path) = &entry.previous_path {
             repo.commit_bot_file_with_deletions(
                 &RepoPathBuf::file(&entry.path),
-                PreparedBlob::from_parts(&entry.content, blob_sha, &compressed_blob),
+                PreparedBlob::from_parts(&content, blob_sha, &compressed_blob),
                 &[RepoPathBuf::file(previous_path)],
                 &entry.message,
                 GitTimestampKst::from_epoch(entry.timestamp),
@@ -381,14 +371,14 @@ fn compile_bare_repo_with_manifest(
         } else {
             repo.commit_bot_file(
                 &RepoPathBuf::file(&entry.path),
-                &entry.content,
+                &content,
                 blob_sha,
                 &compressed_blob,
                 &entry.message,
                 GitTimestampKst::from_epoch(entry.timestamp),
             )?;
         }
-        dates.record_body(&entry.path, &entry.content, repo.head_commit().unwrap());
+        dates.record_body(&entry.path, &content, repo.head_commit().unwrap());
     }
     let projection = &entries[projection_start..];
     if let Some(first) = projection.first() {
@@ -397,13 +387,12 @@ fn compile_bare_repo_with_manifest(
             .filter_map(|entry| entry.previous_path.as_deref())
             .map(RepoPathBuf::file)
             .collect();
-        let files: Vec<_> = projection
+        let files = projection
             .iter()
             .filter(|entry| !entry.delete_only)
-            .map(|entry| (RepoPathBuf::file(&entry.path), entry.content.as_slice()))
-            .collect();
+            .map(|entry| Ok((RepoPathBuf::file(&entry.path), entry.render(attachments)?)));
         repo.commit_bot_tree_changes(
-            &files,
+            files,
             &removals,
             CURRENT_TREE_MESSAGE,
             GitTimestampKst::from_epoch(first.timestamp),
@@ -417,6 +406,8 @@ fn compile_bare_repo_with_manifest(
         head_commit_sha: head.clone(),
         entries_total: entries.len(),
     })?;
+    // The publication needs memory for the index, and it does not read the entries.
+    drop(entries);
     manifest["current_snapshot_applied"] = snapshot_applied.into();
     manifest["final_state_deletions_marked"] = false.into();
     manifest["current_snapshot_policy"] = if limit.is_some() {
@@ -595,6 +586,61 @@ fn record_skipped(dates: &mut DatePlan, skipped: &SkippedSources) {
     }
 }
 
+/// Plans the dates of the sources that `entries` plans. The sources are read again here, so a
+/// source that is not as planned is an error. Otherwise the index and the output could disagree.
+///
+/// When the build commits the bodies, the index refers to a committed body. The plan then keeps
+/// only the hash of its text.
+fn plan_dates(
+    cache: &Path,
+    limit: Option<usize>,
+    entries: &[ImportEntry],
+    attachments: Option<&AttachmentStore>,
+    commits_bodies: bool,
+) -> Result<DatePlan> {
+    let mut planned: HashMap<&Path, &ImportEntry> = entries
+        .iter()
+        .filter(|entry| !entry.snapshot)
+        .map(|entry| (entry.source.as_path(), entry))
+        .collect();
+    let skipped = SkippedSources::default();
+    let sources = date_sources(cache, limit, skipped.clone(), attachments)?.map(|source| {
+        let mut source = source?;
+        let prepared = Prepared::resolve("admrules", &source).with_markdown_hash(&source.markdown);
+        let path = cache.join(&source.source_path);
+        match planned.remove(path.as_path()) {
+            Some(entry) => {
+                ensure_unchanged(
+                    source.repeal == entry.delete_only && blob_id(&source.markdown) == entry.blob,
+                    &path,
+                )?;
+                if commits_bodies && !entry.delete_only && source.canonical_path == entry.path {
+                    source.markdown = Vec::new();
+                }
+            }
+            // The entries leave out only an archived copy that an active copy shadows.
+            None => ensure_unchanged(path.starts_with(cache.join("retired")), &path)?,
+        }
+        Ok((source, prepared))
+    });
+    let mut dates = DatePlan::from_prepared("admrules", false, sources)?;
+    if let Some(path) = planned.keys().min() {
+        ensure_unchanged(false, path)?;
+    }
+    record_skipped(&mut dates, &skipped);
+    Ok(dates)
+}
+
+/// Stops the build when a source is not as it was during the planning.
+fn ensure_unchanged(unchanged: bool, source: &Path) -> Result<()> {
+    ensure!(
+        unchanged,
+        "source changed during the build: {}",
+        source.display()
+    );
+    Ok(())
+}
+
 /// Collects active and archived occurrences without source-current correction.
 ///
 /// An archived copy with the same name as an active copy was never read by the original build.
@@ -740,11 +786,25 @@ struct ImportEntry {
     identity: String,
     delete_only: bool,
     snapshot: bool,
-    content: Vec<u8>,
+    /// The cache file of the document. The build renders the body again when it writes it, because
+    /// the bodies of all entries together do not fit in memory.
+    source: PathBuf,
+    /// The Git blob id of the rendered body.
+    blob: [u8; 20],
     message: String,
     timestamp: i64,
     sort_date: String,
     sort_id: u64,
+}
+
+impl ImportEntry {
+    /// Renders the body again. A source that changed after the planning is an error.
+    fn render(&self, attachments: Option<&AttachmentStore>) -> Result<Vec<u8>> {
+        let (_, rule) = load_admrule(&self.source, file_stem(&self.source))?;
+        let content = render_markdown_with(&rule, attachments)?.into_bytes();
+        ensure_unchanged(blob_id(&content) == self.blob, &self.source)?;
+        Ok(content)
+    }
 }
 
 type PathRegistry = BTreeMap<String, String>;
@@ -808,10 +868,7 @@ fn render_admrule_entries_with_snapshot(
     let mut registry = PathRegistry::new();
     let mut entries = Vec::with_capacity(files.len());
     for path in files {
-        let (_, rule) = load_admrule(
-            &path,
-            path.file_stem().and_then(|s| s.to_str()).unwrap_or(""),
-        )?;
+        let (_, rule) = load_admrule(&path, file_stem(&path))?;
         let rel = admrule_path(&rule, &mut registry);
         entries.push(ImportEntry {
             path: rel.to_string_lossy().replace('\\', "/"),
@@ -819,11 +876,12 @@ fn render_admrule_entries_with_snapshot(
             identity: rule.identity().to_string(),
             delete_only: rule.is_repeal(),
             snapshot: false,
-            content: render_markdown_with(&rule, attachments)?.into_bytes(),
+            blob: blob_id(render_markdown_with(&rule, attachments)?.as_bytes()),
             message: admrule_commit_message(&rule),
             timestamp: commit_timestamp(&rule.issue_date_raw)?,
             sort_date: compact_date_or_epoch(&rule.issue_date_raw),
             sort_id: rule.serial.parse::<u64>().unwrap_or(u64::MAX),
+            source: path,
         });
     }
     entries.sort_by(|a, b| {
@@ -946,7 +1004,8 @@ fn append_current_snapshot_with(
                 identity: identity.clone(),
                 delete_only: false,
                 snapshot: true,
-                content: render_markdown_with(&rule, attachments)?.into_bytes(),
+                blob: blob_id(render_markdown_with(&rule, attachments)?.as_bytes()),
+                source: detail,
                 message: CURRENT_TREE_MESSAGE.to_string(),
                 timestamp,
                 sort_date: compact_date_or_epoch(&snapshot.observed_on),
@@ -971,7 +1030,7 @@ fn append_current_snapshot_with(
     for (identity, entry) in desired {
         if current
             .get(&identity)
-            .is_some_and(|old| old.path == entry.path && old.content == entry.content)
+            .is_some_and(|old| old.path == entry.path && old.blob == entry.blob)
         {
             continue;
         }
@@ -1058,11 +1117,19 @@ fn commit_timestamp(raw: &str) -> Result<i64> {
 /// Compile every XML file under `cache_dir` into `output`.
 #[cfg(test)]
 fn compile_dir(cache_dir: &Path, output: &Path, limit: Option<usize>) -> Result<()> {
-    write_tree(&render_admrule_entries(cache_dir, limit, None)?, output)
+    write_tree(
+        &render_admrule_entries(cache_dir, limit, None)?,
+        output,
+        None,
+    )
 }
 
-/// Writes already rendered entries as a Markdown tree.
-fn write_tree(entries: &[ImportEntry], output: &Path) -> Result<()> {
+/// Renders the planned entries and writes them as a Markdown tree.
+fn write_tree(
+    entries: &[ImportEntry],
+    output: &Path,
+    attachments: Option<&AttachmentStore>,
+) -> Result<()> {
     fs::create_dir_all(output).with_context(|| format!("failed to create {}", output.display()))?;
     fs::write(output.join("README.md"), REPOSITORY_README)?;
     for entry in entries {
@@ -1076,6 +1143,8 @@ fn write_tree(entries: &[ImportEntry], output: &Path) -> Result<()> {
             }
             continue;
         }
+        // A body that cannot be rendered again must not cost the previous document.
+        let content = entry.render(attachments)?;
         if let Some(previous_path) = &entry.previous_path {
             let previous = output.join(previous_path);
             if previous.exists() {
@@ -1087,7 +1156,7 @@ fn write_tree(entries: &[ImportEntry], output: &Path) -> Result<()> {
         if let Some(parent) = target.parent() {
             fs::create_dir_all(parent)?;
         }
-        fs::write(&target, &entry.content)?;
+        fs::write(&target, content)?;
     }
     eprintln!("written {} admrule markdown files", entries.len());
     Ok(())
@@ -1182,6 +1251,10 @@ fn parse_admrule(raw: &[u8], fallback_serial: &str) -> Result<Admrule> {
         current_status: first(&fields, &["현행여부"]).unwrap_or("").to_string(),
         attachments,
         body,
+        addenda: fields
+            .get("부칙내용")
+            .map(|values| values.iter().map(|value| nfc(value)).collect())
+            .unwrap_or_default(),
     })
 }
 
@@ -2074,7 +2147,8 @@ fn parse_deleted_article(line: &str) -> Option<(&str, &str)> {
     let (number, rest) = take_digits(rest)?;
     let rest = rest.strip_prefix('조')?;
     let (branch, rest) = take_optional_branch(rest);
-    if rest.trim() == "삭제" {
+    // The Python pipeline requires a space here. A line without it stays as text.
+    if rest.starts_with(char::is_whitespace) && rest.trim() == "삭제" {
         Some((number, branch))
     } else {
         None
@@ -2175,7 +2249,14 @@ fn render_markdown_resolved(rule: &Admrule, resolutions: Option<&[Resolution]>) 
     } else {
         escape_accidental_markdown_links(rule.body.trim())
     };
-    let body = render_structured_body(&rule.name, &body);
+    let mut body = render_structured_body(&rule.name, &body);
+    if !rule.addenda.is_empty() {
+        body.push_str("\n\n## 부칙");
+        for addendum in &rule.addenda {
+            body.push_str("\n\n");
+            body.push_str(&escape_accidental_markdown_links(addendum));
+        }
+    }
     let original_ministry = if rule.original_ministry.is_empty() {
         String::new()
     } else {
@@ -3195,6 +3276,144 @@ mod tests {
         let error = compile_bare_repo(&cache, &repo, None).unwrap_err();
         assert!(error.to_string().contains("no valid admrule XML"));
         assert!(!repo.exists());
+    }
+
+    const REVISION: &str = "<AdmRulService><행정규칙일련번호>SERIAL</행정규칙일련번호><행정규칙ID>ABC</행정규칙ID><행정규칙명>테스트 고시</행정규칙명><행정규칙종류>고시</행정규칙종류><소관부처명>행정안전부</소관부처명><발령번호>1</발령번호><발령일자>20240504</발령일자><제개정구분명>KIND</제개정구분명><조문내용>BODY</조문내용></AdmRulService>";
+
+    fn revision(serial: &str, kind: &str, body: &str) -> String {
+        REVISION
+            .replace("SERIAL", serial)
+            .replace("KIND", kind)
+            .replace("BODY", body)
+    }
+
+    #[test]
+    fn manifest_refers_to_committed_bodies_and_keeps_the_other_bodies() {
+        let temp = tempfile::tempdir().unwrap();
+        let cache = temp.path().join("cache");
+        fs::create_dir_all(cache.join("retired")).unwrap();
+        for (file, xml) in [
+            ("100.xml", revision("100", "제정", "처음 본문")),
+            ("retired/100.xml", revision("100", "제정", "물러난 본문")),
+            ("200.xml", revision("200", "폐지", "폐지 본문")),
+        ] {
+            fs::write(cache.join(file), xml).unwrap();
+        }
+        fs::write(
+            cache.join("current_snapshot.json"),
+            r#"{"schema_version":1,"observed_on":"2026-01-01","rules":{"ABC":"100"}}"#,
+        )
+        .unwrap();
+        let manifest = temp.path().join("manifest.json");
+
+        compile_bare_repo_with_manifest(
+            &cache,
+            &temp.path().join("out.git"),
+            None,
+            Some(&manifest),
+            None,
+        )
+        .unwrap();
+
+        let bytes = fs::read(&manifest).unwrap();
+        let value: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(bytes, serde_json::to_vec_pretty(&value).unwrap());
+        let mut bodies: Vec<_> = value["date_index"]["revisions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|revision| {
+                let text = revision["body"]["text"].as_str().unwrap_or("");
+                let kept = ["물러난 본문", "폐지 본문"]
+                    .into_iter()
+                    .find(|body| text.contains(body));
+                (revision["body"]["kind"].as_str().unwrap(), kept)
+            })
+            .collect();
+        bodies.sort();
+        assert_eq!(
+            bodies,
+            [
+                ("git", None),
+                ("inline", Some("물러난 본문")),
+                ("inline", Some("폐지 본문")),
+            ]
+        );
+    }
+
+    #[test]
+    fn entry_rejects_a_source_that_changed_after_the_planning() {
+        let temp = tempfile::tempdir().unwrap();
+        let source = temp.path().join("100.xml");
+        fs::write(&source, revision("100", "제정", "처음 본문")).unwrap();
+        let entries = render_admrule_entries(temp.path(), None, None).unwrap();
+        let content = String::from_utf8(entries[0].render(None).unwrap()).unwrap();
+        assert!(content.contains("처음 본문"));
+
+        fs::write(&source, revision("100", "제정", "바뀐 본문")).unwrap();
+
+        let error = entries[0].render(None).unwrap_err().to_string();
+        assert!(
+            error.contains("source changed during the build") && error.contains("100.xml"),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn date_plan_rejects_sources_that_are_not_as_planned() {
+        let temp = tempfile::tempdir().unwrap();
+        let cache = temp.path();
+        let repeal = revision("200", "폐지", "폐지 본문");
+        let restore = || {
+            fs::write(cache.join("100.xml"), revision("100", "제정", "처음 본문")).unwrap();
+            fs::write(cache.join("200.xml"), &repeal).unwrap();
+        };
+        restore();
+        let entries = render_admrule_entries(cache, None, None).unwrap();
+        let plan = |commits| plan_dates(cache, None, &entries, None, commits).map(|_| ());
+        plan(true).unwrap();
+        plan(false).unwrap();
+
+        let changed = [
+            ("200.xml", Some(revision("200", "일부개정", "폐지 본문"))),
+            ("200.xml", Some(revision("200", "폐지", "바뀐 본문"))),
+            ("100.xml", Some(revision("100", "제정", "바뀐 본문"))),
+            ("200.xml", None),
+            ("300.xml", Some(revision("300", "일부개정", "새 본문"))),
+        ];
+        for (file, xml) in changed {
+            restore();
+            match &xml {
+                Some(xml) => fs::write(cache.join(file), xml).unwrap(),
+                None => fs::remove_file(cache.join(file)).unwrap(),
+            }
+            for commits in [true, false] {
+                let error = plan(commits).unwrap_err().to_string();
+                assert!(
+                    error.contains("source changed during the build") && error.contains(file),
+                    "{file}: {error}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn tree_keeps_the_previous_document_when_a_source_changed() {
+        let temp = tempfile::tempdir().unwrap();
+        let cache = temp.path().join("cache");
+        let output = temp.path().join("out");
+        fs::create_dir(&cache).unwrap();
+        let renamed =
+            |body: &str| revision("200", "일부개정", body).replace("테스트 고시", "새 이름 고시");
+        fs::write(cache.join("100.xml"), revision("100", "제정", "처음 본문")).unwrap();
+        fs::write(cache.join("200.xml"), renamed("둘째 본문")).unwrap();
+        let entries = render_admrule_entries(&cache, None, None).unwrap();
+        fs::write(cache.join("200.xml"), renamed("바뀐 본문")).unwrap();
+
+        write_tree(&entries, &output, None).unwrap_err();
+
+        assert!(output.join(&entries[0].path).exists());
+        assert_ne!(entries[0].path, entries[1].path);
     }
 
     #[test]

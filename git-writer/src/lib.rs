@@ -739,10 +739,11 @@ impl BareRepoWriter {
         )
     }
 
-    /// Commits a complete generated tree adjustment as one Git commit.
+    /// Commits a complete generated tree adjustment as one Git commit. It writes each file before
+    /// it takes the next one, so the bodies need not stay in memory together.
     pub fn commit_bot_tree_changes(
         &mut self,
-        files: &[(RepoPathBuf, &[u8])],
+        files: impl IntoIterator<Item = Result<(RepoPathBuf, Vec<u8>)>>,
         stale_paths: &[RepoPathBuf],
         message: &str,
         time: GitTimestampKst,
@@ -750,10 +751,11 @@ impl BareRepoWriter {
         for path in stale_paths {
             self.root.remove_file(&validate_path(path.as_str())?)?;
         }
-        for (path, content) in files {
+        for file in files {
+            let (path, content) = file?;
             let components = validate_path(path.as_str())?;
             self.root.ensure_can_insert_file(&components)?;
-            let (sha, compressed) = precompute_blob(content);
+            let (sha, compressed) = precompute_blob(&content);
             self.writer.write_precompressed_object(
                 PackObjectKind::Blob,
                 content.len(),
