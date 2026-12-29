@@ -2712,6 +2712,12 @@ mod tests {
                 one("시험 조례를 폐지한다. 새 조례를 둔다."),
                 false,
             ),
+            // The rule reads only the end of the line.
+            (
+                "폐지제정",
+                one("새 조례를 둔다. 시험 조례를 폐지한다."),
+                true,
+            ),
             ("폐지제정", String::new(), false),
             ("폐지", one(article), true),
             ("타법폐지", one(article), true),
@@ -2726,14 +2732,19 @@ mod tests {
     #[test]
     fn bare_repo_replaces_the_text_for_a_repeal_and_enact_revision() {
         let old = "<조><조내용>제1조(목적) 옛 조례다.</조내용></조>";
-        let twice = "<조><조문번호>000100</조문번호><조문여부>Y</조문여부><조내용>제1조(목적) 새 조례다.</조내용></조>";
-        for (articles, enacted) in [
-            (twice.to_owned(), true),
-            (twice.repeat(2), true), // The source has an article twice.
-            (
-                "<조><조내용>옛 조례를 폐지한다.</조내용></조>".to_owned(),
-                false,
-            ),
+        let article = |text: &str| {
+            format!(
+                "<조><조문번호>000100</조문번호><조문여부>Y</조문여부><조내용>{text}</조내용></조>"
+            )
+        };
+        let new = article("제1조(목적) 새 조례다.");
+        let warning = "원천 XML의 조문 구조에 오류가 있습니다.";
+        // A source error stays in the document of an enactment, and in the commit of a repeal.
+        for (articles, enacted, error) in [
+            (new.clone(), true, false),
+            (new.repeat(2), true, true),
+            (article("옛 조례를 폐지한다."), false, false),
+            (article("제1조제1조 옛 조례를 폐지한다."), false, true),
         ] {
             let temp = tempfile::tempdir().unwrap();
             let cache = temp.path().join("cache");
@@ -2752,11 +2763,12 @@ mod tests {
             assert!(!files.contains("서울특별시/_본청/조례/옛 조례/본문.md"));
             let path = "서울특별시/_본청/조례/새 조례/본문.md";
             assert_eq!(files.contains(path), enacted, "{files}");
+            let message = git_stdout(&repo, ["log", "-1", "--format=%B"]);
+            assert_eq!(message.contains(warning), error && !enacted, "{message}");
             if enacted {
                 let text = git_stdout(&repo, ["show", &format!("HEAD:{path}")]);
                 assert!(text.contains("새 조례다."), "{text}");
-                let message = git_stdout(&repo, ["log", "-1", "--format=%B"]);
-                assert!(message.ends_with("자치법규일련번호: 2"), "{message}");
+                assert_eq!(text.contains(warning), error, "{text}");
             }
         }
     }
