@@ -1924,7 +1924,7 @@ mod tests {
 
     // tests/test_core/test_markdown.py in the pipeline repository contains the same cases.
     #[test]
-    fn escapes_every_rendered_link_form() {
+    fn escapes_the_same_forms_as_the_pipeline() {
         for (source, expected) in [
             ("[](가)", "\\[](가)"),
             ("[가]()", "\\[가]()"),
@@ -1943,6 +1943,8 @@ mod tests {
             ("[가 [나](다)", "\\[가 [나](다)"),
             ("[가\n[나](다)", "[가\n\\[나](다)"),
             ("[가](\u{1c}#b)", "\\[가](\u{1c}#b)"),
+            ("[가](HTTP://x)", "\\[가](HTTP://x)"),
+            ("[가](http:x)", "\\[가](http:x)"),
         ] {
             assert_eq!(
                 escape_accidental_markdown_links(source),
@@ -1953,7 +1955,7 @@ mod tests {
     }
 
     #[test]
-    fn keeps_text_that_is_not_an_accidental_link() {
+    fn keeps_the_same_forms_as_the_pipeline() {
         for source in [
             "[가](나\n다)",
             "[가\n나](다)",
