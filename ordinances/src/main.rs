@@ -9,7 +9,7 @@ use clap::Parser;
 use git_writer::attachments::{AttachmentStore, FieldValue, Resolution};
 use git_writer::date_index::{
     DatePlan, EnforcementBuild, ListedSource, PATH_REVISION_PREFIX, RunRecord, SourceRevision,
-    build_enforcement, repeal_and_enact_is_repeal, sha256, without_nul,
+    build_enforcement, repeal_sentence_only, sha256, without_nul,
 };
 use git_writer::llm_ledger::LlmLedger;
 use git_writer::{
@@ -116,6 +116,10 @@ struct Ordinance {
     effective_date_raw: String,
     /// 제개정구분.
     amendment: String,
+    /// Whether the revision deletes the document. A repeal-and-enact revision (폐지제정) does so
+    /// only if its only article is a repeal sentence (user decisions). legalize-pipeline has the
+    /// same rule (`_is_repeal_detail`). Change them together.
+    repeal: bool,
     /// 자치법규분야.
     field: String,
     /// 담당부서.
@@ -130,12 +134,6 @@ struct Ordinance {
     addenda: Vec<String>,
     /// Attachment links parsed from 별표 blocks.
     attachments: Vec<Attachment>,
-}
-
-impl Ordinance {
-    fn is_repeal(&self) -> bool {
-        self.amendment.contains("폐지")
-    }
 }
 
 /// Parsed ordinance article unit.
@@ -507,8 +505,6 @@ impl ReaderSource {
             "source changed: {}",
             self.path.display()
         );
-        let repeal = ordinance.is_repeal()
-            && (ordinance.amendment != "폐지제정" || repeal_and_enact_is_repeal(&xml));
         Ok(SourceRevision {
             identity: ordinance.id.clone(),
             revision: self.serial.clone(),
@@ -523,7 +519,7 @@ impl ReaderSource {
             promulgation: ordinance.prom_date_raw.clone(),
             enforcement: ordinance.effective_date_raw.clone(),
             amendment: ordinance.amendment.clone(),
-            repeal,
+            repeal: ordinance.repeal,
             markdown: render_markdown_with(&ordinance, attachments)?.into_bytes(),
             xml,
             secondary_name: String::new(),
@@ -825,11 +821,6 @@ fn date_sources_with<'a>(
             } else {
                 ordinance.serial.clone()
             };
-            // A repeal-and-enact revision (폐지제정) is an enactment in the date index by the
-            // user decision, unless its only article is a repeal sentence. The default build
-            // keeps its original repeal handling.
-            let repeal = ordinance.is_repeal()
-                && (ordinance.amendment != "폐지제정" || repeal_and_enact_is_repeal(&xml));
             Ok(SourceRevision {
                 identity: ordinance.id.clone(),
                 revision: serial_key.clone(),
@@ -841,7 +832,7 @@ fn date_sources_with<'a>(
                 promulgation: ordinance.prom_date_raw.clone(),
                 enforcement: ordinance.effective_date_raw.clone(),
                 amendment: ordinance.amendment.clone(),
-                repeal,
+                repeal: ordinance.repeal,
                 markdown: render_markdown_with(&ordinance, attachments)?.into_bytes(),
                 secondary_name: String::new(),
                 secondary_number: 0,
@@ -998,7 +989,7 @@ fn render_ordinance_entries(
             path: rel.to_string_lossy().replace('\\', "/"),
             previous_path: None,
             identity: ordinance.id.clone(),
-            delete_only: ordinance.is_repeal(),
+            delete_only: ordinance.repeal,
             content: render_markdown_with(&ordinance, attachments)?.into_bytes(),
             message: ordinance_commit_message(&ordinance),
             timestamp: commit_timestamp(&ordinance.prom_date_raw)?,
@@ -1043,7 +1034,7 @@ fn ordinance_commit_message(ordinance: &Ordinance) -> String {
         ordinance.id,
         ordinance.serial
     );
-    if ordinance.is_repeal() && !ordinance.source_errors.is_empty() {
+    if ordinance.repeal && !ordinance.source_errors.is_empty() {
         message.push_str("\n\n");
         message.push_str(&render_source_fields(&ordinance.source_fields));
     }
@@ -1175,6 +1166,11 @@ fn parse_ordinance(raw: &[u8], fallback_id: &str) -> Result<Ordinance> {
     } else {
         collect_source_fields(raw)?
     };
+    let amendment =
+        text_value(first(&fields, &["제개정정보", "제개정구분명", "제개정구분"]).unwrap_or(""));
+    let texts: Vec<&str> = articles.iter().map(|one| one.content.as_str()).collect();
+    let repeal = amendment.contains("폐지")
+        && (amendment != "폐지제정" || repeal_sentence_only(&texts.join("\n")));
     Ok(Ordinance {
         id,
         serial: first(&fields, &["자치법규일련번호"])
@@ -1186,9 +1182,8 @@ fn parse_ordinance(raw: &[u8], fallback_id: &str) -> Result<Ordinance> {
         prom_date_raw: first(&fields, &["공포일자"]).unwrap_or("").to_string(),
         prom_no: first(&fields, &["공포번호"]).unwrap_or("").to_string(),
         effective_date_raw: first(&fields, &["시행일자"]).unwrap_or("").to_string(),
-        amendment: text_value(
-            first(&fields, &["제개정정보", "제개정구분명", "제개정구분"]).unwrap_or(""),
-        ),
+        amendment,
+        repeal,
         field: text_value(first(&fields, &["자치법규분야명"]).unwrap_or("")),
         department: text_value(first(&fields, &["담당부서명"]).unwrap_or("")),
         body: collect_body(&fields, &["조문내용", "조내용", "본문", "내용"]),
@@ -2672,6 +2667,98 @@ mod tests {
         assert_eq!(git_stdout(&repo, ["rev-list", "--count", "--all"]), "3");
         let files = git_stdout(&repo, ["ls-tree", "-r", "--name-only", "HEAD"]);
         assert!(!files.contains("서울특별시/_본청/조례/서울특별시 폐지대상 조례/본문.md"));
+    }
+
+    fn repeal_and_enact(serial: &str, day: &str, name: &str, kind: &str, articles: &str) -> String {
+        format!(
+            "<LawService><자치법규기본정보><자치법규ID>2000111</자치법규ID><자치법규일련번호>{serial}</자치법규일련번호>\
+             <자치법규명>{name}</자치법규명><자치법규종류>C0001</자치법규종류><지자체기관명>서울특별시</지자체기관명>\
+             <공포일자>{day}</공포일자><공포번호>{serial}</공포번호><제개정정보>{kind}</제개정정보></자치법규기본정보>\
+             <조문>{articles}</조문><부칙><부칙내용>이 조례는 공포한 날부터 시행한다.</부칙내용></부칙></LawService>"
+        )
+    }
+
+    /// legalize-pipeline has the same cases (`REPEAL_CASES` in its `test_repeal_and_enact.py`).
+    #[test]
+    fn a_repeal_and_enact_revision_is_a_repeal_only_with_one_repeal_sentence() {
+        let one = |text: &str| format!("<조><조내용>{text}</조내용></조>");
+        let article = "제1조(목적) 새 조례다.";
+        let sentence = "시험 조례를 폐지한다.";
+        for (kind, articles, repeal) in [
+            ("폐지제정", one(sentence), true),
+            (
+                "폐지제정",
+                one("<![CDATA[\n시험 조례는 폐지한다\n]]>"),
+                true,
+            ),
+            ("폐지제정", one("시험 조례를 폐지 한다 ."), true),
+            ("폐지제정", one("시험 조례를 <![CDATA[폐지한다.]]>"), true),
+            ("폐지제정", one("가&amp;나 조례를 폐지한다."), true),
+            ("폐지제정", format!("{}{}", one(""), one(sentence)), true),
+            ("폐지제정", one(article), false),
+            (
+                "폐지제정",
+                format!("{}{}", one(article), one(sentence)),
+                false,
+            ),
+            (
+                "폐지제정",
+                format!("{}{}", one(sentence), one(sentence)),
+                false,
+            ),
+            ("폐지제정", one(&format!("{article}\n{sentence}")), false),
+            (
+                "폐지제정",
+                one("시험 조례를 폐지한다. 새 조례를 둔다."),
+                false,
+            ),
+            ("폐지제정", String::new(), false),
+            ("폐지", one(article), true),
+            ("타법폐지", one(article), true),
+            ("제정", one(sentence), false),
+        ] {
+            let xml = repeal_and_enact("2", "20240201", "시험 조례", kind, &articles);
+            let parsed = parse_ordinance(xml.as_bytes(), "1").unwrap();
+            assert_eq!(parsed.repeal, repeal, "{kind} {articles}");
+        }
+    }
+
+    #[test]
+    fn bare_repo_replaces_the_text_for_a_repeal_and_enact_revision() {
+        let old = "<조><조내용>제1조(목적) 옛 조례다.</조내용></조>";
+        let twice = "<조><조문번호>000100</조문번호><조문여부>Y</조문여부><조내용>제1조(목적) 새 조례다.</조내용></조>";
+        for (articles, enacted) in [
+            (twice.to_owned(), true),
+            (twice.repeat(2), true), // The source has an article twice.
+            (
+                "<조><조내용>옛 조례를 폐지한다.</조내용></조>".to_owned(),
+                false,
+            ),
+        ] {
+            let temp = tempfile::tempdir().unwrap();
+            let cache = temp.path().join("cache");
+            fs::create_dir(&cache).unwrap();
+            let first = repeal_and_enact("1", "20240101", "옛 조례", "제정", old);
+            let second = repeal_and_enact("2", "20240201", "새 조례", "폐지제정", &articles);
+            fs::write(cache.join("1.xml"), first).unwrap();
+            fs::write(cache.join("2.xml"), second).unwrap();
+            let repo = temp.path().join("out.git");
+
+            compile_bare_repo(&cache, &repo, None).unwrap();
+
+            git_ok(&repo, ["fsck", "--full"]);
+            assert_eq!(git_stdout(&repo, ["rev-list", "--count", "--all"]), "3");
+            let files = git_stdout(&repo, ["ls-tree", "-r", "--name-only", "HEAD"]);
+            assert!(!files.contains("서울특별시/_본청/조례/옛 조례/본문.md"));
+            let path = "서울특별시/_본청/조례/새 조례/본문.md";
+            assert_eq!(files.contains(path), enacted, "{files}");
+            if enacted {
+                let text = git_stdout(&repo, ["show", &format!("HEAD:{path}")]);
+                assert!(text.contains("새 조례다."), "{text}");
+                let message = git_stdout(&repo, ["log", "-1", "--format=%B"]);
+                assert!(message.ends_with("자치법규일련번호: 2"), "{message}");
+            }
+        }
     }
 
     #[test]

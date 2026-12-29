@@ -291,6 +291,7 @@ struct Addendum {
 }
 
 /// Extracts addenda and body text without metadata date substitution.
+#[cfg(test)]
 fn date_text(xml: &[u8]) -> Result<DateText> {
     date_text_with(xml, true)
 }
@@ -4172,19 +4173,16 @@ fn addendum_rule_amendment(amendment: &str) -> bool {
 }
 
 /// Tells whether the article text is one repeal sentence ("... 조례를 폐지한다.") and nothing else.
-fn repeal_sentence_only(body: &str) -> bool {
+///
+/// A repeal-and-enact revision (폐지제정) with only such an article enacts nothing, so it is a
+/// repeal (user decision).
+pub fn repeal_sentence_only(body: &str) -> bool {
     let body = body.trim();
     !body.is_empty()
         && !body.contains('\n')
         && compact_text(body)
             .trim_end_matches('.')
             .ends_with("폐지한다")
-}
-
-/// Tells whether a repeal-and-enact source (폐지제정) is a repeal: its only article is one
-/// repeal sentence. Such a revision enacts nothing, so the new paths treat it as a repeal.
-pub fn repeal_and_enact_is_repeal(xml: &[u8]) -> bool {
-    date_text(xml).is_ok_and(|found| repeal_sentence_only(&found.body))
 }
 
 /// Result of the single-addendum label rule.
@@ -7423,7 +7421,7 @@ fn resolve_rules_base(
     // A repeal-and-enact revision (폐지제정) is an enactment under the user decision, except
     // one whose only article is a repeal sentence, which is a repeal (user decision).
     if dataset == "ordinances" && source.amendment == "폐지제정" {
-        if repeal_sentence_only(&body) {
+        if source.repeal {
             extra.insert("amendment_treated_as".to_owned(), json!("폐지"));
             extra.insert(
                 "amendment_user_decision".to_owned(),
@@ -10122,7 +10120,7 @@ mod tests {
             promulgation: promulgation.to_owned(),
             enforcement: "99991231".to_owned(),
             amendment: amendment.to_owned(),
-            repeal: amendment.contains("폐지"),
+            repeal: amendment.contains("폐지") && amendment != "폐지제정",
             markdown: Vec::new(),
             secondary_name: String::new(),
             secondary_number: 0,
@@ -11757,6 +11755,7 @@ mod tests {
         // MST 2120871 shape: the only article is one repeal sentence, so it is a repeal.
         let mut bare = revision("조례", "폐지제정", "20260410", 1, "");
         bare.enforcement = "20260410".to_owned();
+        bare.repeal = true;
         bare.xml = "<LawService><조문><조><조내용>세종교육대상 조례를 폐지한다.\n</조내용></조></조문></LawService>"
             .as_bytes()
             .to_vec();
@@ -11768,16 +11767,6 @@ mod tests {
             found.date_evidence["amendment_user_decision"],
             REPEAL_ONLY_DECISION
         );
-        assert!(repeal_and_enact_is_repeal(&bare.xml));
-        // Two articles, a repeal sentence among other text, or no repeal sentence is an enactment.
-        for body in [
-            "<조><조내용>제1조(목적) 새 조례다.</조내용></조><조><조내용>이 조례를 폐지한다.</조내용></조>",
-            "<조><조내용>제1조 이 조례는 다음과 같이 제정한다. 종전 조례를 폐지한다.\n제2조 둘째 조문이다.</조내용></조>",
-            "<조><조내용>제1조(목적) 새 조례다.</조내용></조>",
-        ] {
-            let xml = format!("<LawService><조문>{body}</조문></LawService>").into_bytes();
-            assert!(!repeal_and_enact_is_repeal(&xml), "{body}");
-        }
         // A plain repeal keeps its date and an excluded kind stays excluded.
         let mut repeal = revision("조례", "폐지", "20100601", 1, "");
         repeal.enforcement = "20100701".to_owned();
