@@ -522,88 +522,204 @@ fn deleted_article_needs_a_space_and_matches_python() {
     }
 }
 
-#[test]
-fn snapshot_path_swaps_preserve_both_identities_in_bare_repository() {
+/// The compiler assigns the paths of the current tree again from the selected revisions only. A full
+/// Python import keeps the path of each publication (legalize-pipeline#260). The paths can thus differ
+/// if the first rule that published a name is not the first selected rule with that name.
+/// The name of a repeal revision has the prefix `폐지:`.
+/// Each case therefore names the path of both programs. `current` has the identity, the selected serial,
+/// the directory of the compiler and the directory of the pipeline.
+fn assert_current_paths(
+    case: &str,
+    revisions: &[(&str, &str, &str, &str)],
+    current: &[(&str, &str, &str, &str)],
+) {
     let pipeline = pipeline_dir().expect("Python pipeline required for snapshot parity");
     let temp = tempfile::tempdir().unwrap();
     let cache = temp.path().join("cache");
     fs::create_dir(&cache).unwrap();
-    for (serial, identity, name, date) in [
-        ("123", "ABC", "규칙 A", "20240101"),
-        ("124", "DEF", "규칙 B", "20240101"),
-        ("125", "ABC", "규칙 B", "20250101"),
-        ("126", "DEF", "규칙 A", "20250101"),
-    ] {
-        fs::write(
-            cache.join(format!("{serial}.xml")),
-            SAMPLE_XML
-                .replace("123", serial)
-                .replace("ABC", identity)
+    for (serial, identity, name, date) in revisions {
+        let xml = SAMPLE_XML
+            .replace(">123<", &format!(">{serial}<"))
+            .replace("ABC", identity)
+            .replace("20240504", date);
+        let xml = match name.strip_prefix("폐지:") {
+            Some(name) => xml
                 .replace("공공데이터 관리지침", name)
-                .replace("20240504", date),
-        )
-        .unwrap();
+                .replace("일부개정", "폐지")
+                .replace("200402", "200404"),
+            None => xml.replace("공공데이터 관리지침", name),
+        };
+        fs::write(cache.join(format!("{serial}.xml")), xml).unwrap();
     }
+    let rules: std::collections::BTreeMap<_, _> = current
+        .iter()
+        .map(|(identity, serial, ..)| (identity, serial))
+        .collect();
     fs::write(
         cache.join("current_snapshot.json"),
         serde_json::json!({
-            "schema_version":1,"observed_on":"2026-10-09","rules":{"ABC":"125","DEF":"126"}
+            "schema_version": 1, "observed_on": "2026-10-09", "rules": rules
         })
         .to_string(),
     )
     .unwrap();
     let bare = temp.path().join("output.git");
-    let clone = temp.path().join("clone");
-    assert!(
+    let rust_out = temp.path().join("clone");
+    let python_out = temp.path().join("python");
+    for command in [
         Command::new(env!("CARGO_BIN_EXE_admrule-kr-compiler"))
             .arg(&cache)
             .arg("-o")
-            .arg(&bare)
-            .output()
-            .unwrap()
-            .status
-            .success()
-    );
-    assert!(
-        Command::new("git")
-            .arg("clone")
-            .arg(&bare)
-            .arg(&clone)
-            .output()
-            .unwrap()
-            .status
-            .success()
-    );
-    let python_out = temp.path().join("python");
-    assert!(
+            .arg(&bare),
+        Command::new("git").arg("clone").arg(&bare).arg(&rust_out),
         Command::new(std::env::var("PYTHON").unwrap_or_else(|_| "python".into()))
             .args(["-m", "admrules.import_admrules", "--repo"])
             .arg(&python_out)
             .env("PYTHONPATH", &pipeline)
-            .env("LEGALIZE_ADMRULE_CACHE_DIR", &cache)
-            .output()
-            .unwrap()
-            .status
-            .success()
-    );
-    let files = Command::new("git")
-        .arg("-C")
-        .arg(&clone)
-        .args(["-c", "core.quotePath=false", "ls-files"])
-        .output()
-        .unwrap();
-    let files = String::from_utf8(files.stdout).unwrap();
-    let bodies: Vec<_> = files
-        .lines()
-        .filter(|path| path.ends_with("/본문.md"))
-        .collect();
-    assert_eq!(bodies.len(), 2);
-    for path in bodies {
-        assert_eq!(
-            fs::read(clone.join(path)).unwrap(),
-            fs::read(python_out.join(path)).unwrap()
-        );
+            .env("LEGALIZE_ADMRULE_CACHE_DIR", &cache),
+    ] {
+        let run = command.output().unwrap();
+        let error = String::from_utf8_lossy(&run.stderr);
+        assert!(run.status.success(), "{case}: {error}");
     }
+    let rust = tree_files(&rust_out);
+    let python = tree_files(&python_out);
+    assert_eq!(rust.len(), current.len(), "{case}");
+    assert_eq!(python.len(), current.len(), "{case}");
+    for (identity, serial, rust_name, python_name) in current {
+        // Two rules cannot pass with one document, because each text has its own identity.
+        let text = |root: &Path, files: &[(PathBuf, String)], name: &str| {
+            let path = root.join(format!("행정안전부/_본부/고시/{name}/본문.md"));
+            let found = files.iter().find(|(file, _)| *file == path);
+            found
+                .unwrap_or_else(|| panic!("{case}: {identity} has no document at {path:?}"))
+                .1
+                .clone()
+        };
+        let actual = text(&rust_out, &rust, rust_name);
+        assert_eq!(actual, text(&python_out, &python, python_name), "{case}");
+        for (key, value) in [("행정규칙ID", identity), ("행정규칙일련번호", serial)] {
+            assert!(
+                actual.lines().any(|line| {
+                    line.strip_prefix(key)
+                        .and_then(|line| line.strip_prefix(": "))
+                        .is_some_and(|found| found.trim_matches('\'') == *value)
+                }),
+                "{case}: {key} is not {value}"
+            );
+        }
+    }
+}
+
+#[test]
+fn snapshot_path_swaps_preserve_both_identities_in_bare_repository() {
+    assert_current_paths(
+        "two rules exchange their names",
+        &[
+            ("123", "ABC", "규칙 A", "20240101"),
+            ("124", "DEF", "규칙 B", "20240101"),
+            ("125", "ABC", "규칙 B", "20250101"),
+            ("126", "DEF", "규칙 A", "20250101"),
+        ],
+        &[
+            ("ABC", "125", "규칙 B", "규칙 B_제2024-1호"),
+            ("DEF", "126", "규칙 A", "규칙 A_제2024-1호"),
+        ],
+    );
+}
+
+#[test]
+fn a_name_with_an_earlier_owner_has_a_known_path_in_both_programs() {
+    let reused = [("DEF", "126", "규칙 A", "규칙 A_제2024-1호")];
+    assert_current_paths(
+        "the earlier owner has another name now",
+        &[
+            ("123", "ABC", "규칙 A", "20240101"),
+            ("124", "ABC", "규칙 B", "20250101"),
+            ("126", "DEF", "규칙 A", "20260101"),
+        ],
+        &[reused[0], ("ABC", "124", "규칙 B", "규칙 B")],
+    );
+    assert_current_paths(
+        "the earlier owner has a repeal",
+        &[
+            ("123", "ABC", "규칙 A", "20240101"),
+            ("124", "ABC", "폐지:규칙 A", "20250101"),
+            ("126", "DEF", "규칙 A", "20260101"),
+        ],
+        &reused,
+    );
+    assert_current_paths(
+        "the earlier owner left the current list",
+        &[
+            ("123", "ABC", "규칙 A", "20240101"),
+            ("126", "DEF", "규칙 A", "20260101"),
+        ],
+        &reused,
+    );
+    // Both rules keep the name. The new revision of the first rule has the larger serial.
+    assert_current_paths(
+        "the first of two rules with one name has a new revision",
+        &[
+            ("123", "ABC", "규칙 A", "20240101"),
+            ("124", "DEF", "규칙 A", "20240102"),
+            ("125", "ABC", "규칙 A", "20250101"),
+        ],
+        &[
+            ("ABC", "125", "규칙 A_제2024-1호", "규칙 A"),
+            ("DEF", "124", "규칙 A", "규칙 A_제2024-1호"),
+        ],
+    );
+}
+
+#[test]
+fn other_current_paths_match_python() {
+    assert_current_paths(
+        "no rule uses the earlier name again",
+        &[
+            ("123", "ABC", "규칙 A", "20240101"),
+            ("124", "DEF", "규칙 C", "20240101"),
+            ("125", "ABC", "규칙 B", "20250101"),
+        ],
+        &[
+            ("ABC", "125", "규칙 B", "규칙 B"),
+            ("DEF", "124", "규칙 C", "규칙 C"),
+        ],
+    );
+    let first = ("123", "ABC", "규칙 A", "20240101");
+    let second = ("124", "DEF", "규칙 A", "20240102");
+    let shared = |serial| {
+        [
+            ("ABC", "123", "규칙 A", "규칙 A"),
+            ("DEF", serial, "규칙 A_제2024-1호", "규칙 A_제2024-1호"),
+        ]
+    };
+    assert_current_paths("two rules with one name", &[first, second], &shared("124"));
+    assert_current_paths(
+        "the second of two rules with one name has a new revision",
+        &[first, second, ("125", "DEF", "규칙 A", "20250101")],
+        &shared("125"),
+    );
+    assert_current_paths(
+        "only a repeal had the name before",
+        &[
+            ("123", "ABC", "폐지:규칙 A", "20240101"),
+            ("124", "DEF", "규칙 A", "20250101"),
+        ],
+        &[("DEF", "124", "규칙 A", "규칙 A")],
+    );
+    // Both programs compare the serials as text.
+    assert_current_paths(
+        "the serials have different lengths",
+        &[
+            ("99", "ABC", "규칙 A", "20240101"),
+            ("100", "DEF", "규칙 A", "20240102"),
+        ],
+        &[
+            ("ABC", "99", "규칙 A_제2024-1호", "규칙 A_제2024-1호"),
+            ("DEF", "100", "규칙 A", "규칙 A"),
+        ],
+    );
 }
 
 #[test]
