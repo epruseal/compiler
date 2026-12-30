@@ -190,9 +190,9 @@ struct Group {
 /// Maximum delta chain depth of blobs and trees (matches git's default repack limit).
 const MAX_DELTA_DEPTH: usize = 50;
 
-/// Maximum depth of a `kr/` anchor, and maximum number of chained trees after one anchor.
+/// Maximum depth of a new `kr/` anchor, and maximum number of chained trees after one anchor.
 ///
-/// The sum of the two is `MAX_DELTA_DEPTH`.
+/// The sum of the two is `MAX_DELTA_DEPTH`. An anchor that was already in the pack can be deeper.
 const KR_ANCHOR_SPAN: usize = MAX_DELTA_DEPTH / 2;
 
 /// Position and delta depth of one object in the pack.
@@ -1777,12 +1777,15 @@ mod tests {
         the quick brown fox jumps over the lazy dog while the five boxing wizards jump quickly\n\
         pack my box with five dozen liquor jugs and then sphinx of black quartz judge my vow\n";
 
-    /// Writes one history of `(group, file, version)` commits and returns the repository.
+    /// Writes one history of `(group, file, version)` commits.
+    ///
+    /// Returns the repository and the number of full `kr/` trees in it.
     fn write_history(
         temp: &TempDir,
         commits: impl IntoIterator<Item = (usize, usize, usize)>,
-    ) -> PathBuf {
+    ) -> (PathBuf, usize) {
         let (output, mut writer) = new_writer(temp);
+        let mut full_kr_trees = std::collections::HashSet::new();
         for (group, file, version) in commits {
             let body = format!("group {group} file {file} version {version}\n{FILLER}");
             let (sha, compressed) = precompute_blob(body.as_bytes());
@@ -1796,9 +1799,24 @@ mod tests {
                     GitTimestampKst::from_promulgation_date("20240101").unwrap(),
                 )
                 .unwrap();
+
+            // The bytes of each delta base must be the bytes of the object at its position.
+            let anchor = writer.kr.anchor.as_ref().unwrap();
+            let kr = writer.kr.current_object.unwrap();
+            for (tree, object) in [
+                (&anchor.tree, anchor.object),
+                (&writer.kr.cache, kr),
+                (&writer.root.cache, writer.root.current_object.unwrap()),
+            ] {
+                let sha = git_hash(PackObjectKind::Tree.git_type_name(), tree);
+                assert_eq!(writer.writer.packed(&sha).offset, object.offset);
+            }
+            if kr.depth == 0 {
+                full_kr_trees.insert(kr.offset);
+            }
         }
         writer.finish().unwrap();
-        output
+        (output, full_kr_trees.len())
     }
 
     #[test]
@@ -1809,7 +1827,7 @@ mod tests {
         // the limit of the root, `kr/` and one group many times.
         let growth = (0..300).map(|n| (n % 60, n / 60, 0));
         let updates = (0..1500).map(|n| (if n % 2 == 0 { 0 } else { n % 60 }, n % 5, n + 1));
-        let output = write_history(&temp, growth.chain(updates));
+        let (output, full_kr_trees) = write_history(&temp, growth.chain(updates));
 
         git_stdout(&output, ["fsck", "--full", "--strict"]);
         // The id comes from the code before the limit. The limit must not change an object.
@@ -1821,13 +1839,8 @@ mod tests {
         let depths = pack_depths(&output, "tree");
         let deepest = depths.iter().copied().max().unwrap();
         assert!(deepest <= MAX_DELTA_DEPTH, "deepest tree delta: {deepest}");
-        // The limit must not come from trees that are all full objects.
-        let full = depths.iter().filter(|depth| **depth == 0).count();
-        assert!(
-            full * 10 < depths.len(),
-            "{full} of {} trees are full",
-            depths.len()
-        );
+        // A full `kr/` tree is large. The anchors must keep such trees below 1% of the commits.
+        assert!(full_kr_trees * 100 < 1800, "{full_kr_trees} full kr trees");
     }
 
     #[test]
@@ -1855,7 +1868,7 @@ mod tests {
             versions[slot] = version;
             commits.push((slot / 5, slot % 5, version));
         }
-        let output = write_history(&temp, commits);
+        let (output, _) = write_history(&temp, commits);
         git_stdout(&output, ["fsck", "--full", "--strict"]);
         let depths = pack_depths(&output, "tree");
         let deepest = depths.iter().copied().max().unwrap();
