@@ -72,6 +72,7 @@ legalize-kr-compiler ../.cache -o ./another.git
 - 매 실행마다 fresh bare repo를 새로 만듭니다.
 - branch는 `main`입니다.
 - object database는 direct pack writer로 만들고, 마지막에 `git index-pack`으로 마무리합니다.
+- pack의 delta 사슬은 blob과 tree 모두 50단계를 넘지 않습니다.
 - refs backend는 `HEAD`와 `refs/heads/main` loose ref 파일을 직접 씁니다.
 - commit author/committer는 `legalize-kr-bot <bot@legalize.kr>`입니다.
 - 기본 공포일 빌드의 commit timestamp는 공포일자 기준 KST `12:00:00`입니다.

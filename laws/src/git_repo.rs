@@ -183,12 +183,26 @@ struct Group {
     prev_tree_bytes: Option<Vec<u8>>,
     /// Object id of the previous subtree revision.
     prev_tree_sha: Option<[u8; 20]>,
-    /// Pack byte offset of the previous subtree object (base for OFS_DELTA).
-    prev_tree_offset: Option<u64>,
+    /// Pack position of the previous subtree object (base for OFS_DELTA).
+    prev_tree_object: Option<PackedObject>,
 }
 
-/// Maximum blob delta chain depth (matches git's default repack limit).
+/// Maximum delta chain depth of blobs and trees (matches git's default repack limit).
 const MAX_DELTA_DEPTH: usize = 50;
+
+/// Maximum depth of a `kr/` anchor, and maximum number of chained trees after one anchor.
+///
+/// The sum of the two is `MAX_DELTA_DEPTH`.
+const KR_ANCHOR_SPAN: usize = MAX_DELTA_DEPTH / 2;
+
+/// Position and delta depth of one object in the pack.
+#[derive(Debug, Clone, Copy)]
+struct PackedObject {
+    /// Byte offset of the object (base for OFS_DELTA).
+    offset: u64,
+    /// Delta chain depth (0 = full object).
+    depth: usize,
+}
 
 /// Previous blob revision kept as a possible delta base.
 #[derive(Debug, Clone)]
@@ -197,10 +211,8 @@ struct PreviousBlob {
     sha: [u8; 20],
     /// Full blob contents used for delta construction.
     content: Vec<u8>,
-    /// Current delta chain depth (0 = full object, increments per OFS_DELTA).
-    depth: usize,
-    /// Pack byte offset where this blob was written (base for OFS_DELTA).
-    offset: u64,
+    /// Pack position where this blob was written (base for OFS_DELTA).
+    object: PackedObject,
 }
 
 /// Borrowed blob payload that was already hashed and compressed off the writer hot path.
@@ -235,8 +247,17 @@ struct RootTreeState {
     dirty_entry: Option<DirtyRootEntry>,
     /// Most recently written root tree SHA.
     current_sha: Option<[u8; 20]>,
-    /// Pack byte offset of the most recently written root tree (base for OFS_DELTA).
-    current_offset: Option<u64>,
+    /// Pack position of the most recently written root tree (base for OFS_DELTA).
+    current_object: Option<PackedObject>,
+}
+
+/// Earlier `kr/` tree that later trees use as a delta base when the chain is at its limit.
+#[derive(Debug)]
+struct KrAnchor {
+    /// Serialized tree bytes.
+    tree: Vec<u8>,
+    /// Pack position of the tree.
+    object: PackedObject,
 }
 
 /// Cached `kr/` subtree bytes plus per-group lookup metadata.
@@ -252,8 +273,10 @@ struct KrTreeState {
     sha_offsets: Vec<usize>,
     /// Most recently written `kr/` tree SHA.
     current_sha: Option<[u8; 20]>,
-    /// Pack byte offset of the most recently written `kr/` tree (base for OFS_DELTA).
-    current_offset: Option<u64>,
+    /// Pack position of the most recently written `kr/` tree (base for OFS_DELTA).
+    current_object: Option<PackedObject>,
+    /// Most recent anchor of the `kr/` delta chain.
+    anchor: Option<KrAnchor>,
     /// Whether group insertion changed the `kr/` tree layout.
     structure_dirty: bool,
     /// Group index whose subtree SHA changed most recently.
@@ -278,8 +301,8 @@ struct PackWriter {
     object_count: u32,
     /// Filesystem path of the `.pack` file being written.
     path: PathBuf,
-    /// Object ids already emitted, mapped to their byte offset inside the pack.
-    seen: HashMap<[u8; 20], u64>,
+    /// Object ids already emitted, mapped to their position inside the pack.
+    seen: HashMap<[u8; 20], PackedObject>,
     /// Accumulated index entries for `.idx` v2 generation.
     idx_entries: Vec<IdxEntry>,
     /// Running byte offset tracking how many bytes have been written so far.
@@ -519,7 +542,6 @@ impl BareRepoWriter {
         //
         // Store the file body first, preferably as a delta against the previous revision.
         //
-        let mut new_depth = 0usize;
         if let Some(previous) = entry.previous_blob.as_ref() {
             let previous_len = previous.content.len();
             let current_len = content.len();
@@ -536,13 +558,12 @@ impl BareRepoWriter {
             if previous.sha != blob.sha
                 && smaller >= 128
                 && larger <= smaller.saturating_mul(2)
-                && previous.depth < MAX_DELTA_DEPTH
+                && previous.object.depth < MAX_DELTA_DEPTH
             {
                 let delta = create_delta(&previous.content, content);
                 if delta.len() < content.len() * 3 / 4 {
                     self.writer
-                        .write_ofs_delta(previous.offset, &delta, blob.sha)?;
-                    new_depth = previous.depth + 1;
+                        .write_ofs_delta(previous.object, &delta, blob.sha)?;
                 } else {
                     self.writer.write_precompressed_object(
                         PackObjectKind::Blob,
@@ -570,9 +591,8 @@ impl BareRepoWriter {
         entry.sha = blob.sha;
         entry.previous_blob = Some(PreviousBlob {
             sha: blob.sha,
-            depth: new_depth,
             content: content.to_vec(),
-            offset: self.writer.offset_of(&blob.sha),
+            object: self.writer.packed(&blob.sha),
         });
 
         //
@@ -604,7 +624,7 @@ impl BareRepoWriter {
                 cached_sha: None,
                 prev_tree_bytes: None,
                 prev_tree_sha: None,
-                prev_tree_offset: None,
+                prev_tree_object: None,
             },
         );
         for index in self.kr.group_indices.values_mut() {
@@ -636,74 +656,16 @@ impl BareRepoWriter {
                 if group.cached_sha.is_some() {
                     continue;
                 }
-                //
-                // Group subtrees are only needed here, right before their SHA is refreshed. Keep
-                // the serialization local so the byte layout is visible at the call site where it
-                // matters: `100644/40000`, filename, NUL, then the child object id.
-                //
-                let tree = {
-                    let mut tree = Vec::new();
-                    for entry in &group.files {
-                        tree.extend_from_slice(if entry.is_tree { b"40000 " } else { b"100644 " });
-                        tree.extend_from_slice(&entry.name);
-                        tree.push(0);
-                        tree.extend_from_slice(&entry.sha);
-                    }
-                    tree
-                };
-                let sha = git_hash(PackObjectKind::Tree.git_type_name(), &tree);
-                if let (Some(prev_bytes), Some(prev_offset)) =
-                    (group.prev_tree_bytes.as_ref(), group.prev_tree_offset)
-                {
-                    let delta = create_delta(prev_bytes, &tree);
-                    if delta.len() < tree.len() * 3 / 4 {
-                        self.writer.write_ofs_delta(prev_offset, &delta, sha)?;
-                    } else {
-                        self.writer.write_object(PackObjectKind::Tree, &tree)?;
-                    }
-                } else {
-                    self.writer.write_object(PackObjectKind::Tree, &tree)?;
-                }
-                group.prev_tree_bytes = Some(tree);
-                group.prev_tree_sha = Some(sha);
-                group.prev_tree_offset = Some(self.writer.offset_of(&sha));
-                group.cached_sha = Some(sha);
+                self.writer.write_group_tree(group)?;
             }
         } else if let Some(index) = self.kr.dirty_group_index
             && self.kr.groups[index].cached_sha.is_none()
         {
-            let group = &mut self.kr.groups[index];
             //
             // Most commits only touch one law file, so recomputing the affected subtree alone
             // avoids scanning every cached group on the hot path.
             //
-            let tree = {
-                let mut tree = Vec::new();
-                for entry in &group.files {
-                    tree.extend_from_slice(if entry.is_tree { b"40000 " } else { b"100644 " });
-                    tree.extend_from_slice(&entry.name);
-                    tree.push(0);
-                    tree.extend_from_slice(&entry.sha);
-                }
-                tree
-            };
-            let sha = git_hash(PackObjectKind::Tree.git_type_name(), &tree);
-            if let (Some(prev_bytes), Some(prev_offset)) =
-                (group.prev_tree_bytes.as_ref(), group.prev_tree_offset)
-            {
-                let delta = create_delta(prev_bytes, &tree);
-                if delta.len() < tree.len() * 3 / 4 {
-                    self.writer.write_ofs_delta(prev_offset, &delta, sha)?;
-                } else {
-                    self.writer.write_object(PackObjectKind::Tree, &tree)?;
-                }
-            } else {
-                self.writer.write_object(PackObjectKind::Tree, &tree)?;
-            }
-            group.prev_tree_bytes = Some(tree);
-            group.prev_tree_sha = Some(sha);
-            group.prev_tree_offset = Some(self.writer.offset_of(&sha));
-            group.cached_sha = Some(sha);
+            self.writer.write_group_tree(&mut self.kr.groups[index])?;
         }
 
         //
@@ -735,8 +697,7 @@ impl BareRepoWriter {
                     None
                 };
 
-                let base_kr_offset = self.kr.current_offset;
-                if let (Some(pos), Some(base_offset)) = (new_group_pos, base_kr_offset) {
+                if let (Some(pos), Some(_)) = (new_group_pos, self.kr.current_object) {
                     // In-place splice: construct entry, insert into cache, emit tiny delta
                     let group = &self.kr.groups[pos];
                     let group_sha = group.cached_sha.context("missing cached subtree SHA")?;
@@ -781,12 +742,7 @@ impl BareRepoWriter {
                     }
                     self.kr.sha_offsets.insert(pos, byte_pos + sha_off_in_entry);
 
-                    let kr_tree_sha =
-                        git_hash(PackObjectKind::Tree.git_type_name(), &self.kr.cache);
-                    self.writer
-                        .write_ofs_delta(base_offset, &delta, kr_tree_sha)?;
-                    self.kr.current_sha = Some(kr_tree_sha);
-                    self.kr.current_offset = Some(self.writer.offset_of(&kr_tree_sha));
+                    self.write_kr_tree(Some(&delta))?;
                 } else {
                     // First time or multiple groups changed: full rebuild
                     self.kr.cache.clear();
@@ -800,43 +756,23 @@ impl BareRepoWriter {
                             &group.cached_sha.context("missing cached subtree SHA")?,
                         );
                     }
-                    let kr_tree_sha = self
-                        .writer
-                        .write_object(PackObjectKind::Tree, &self.kr.cache)?;
-                    self.kr.current_sha = Some(kr_tree_sha);
-                    self.kr.current_offset = Some(self.writer.offset_of(&kr_tree_sha));
+                    self.write_kr_tree(None)?;
                 }
                 self.kr.structure_dirty = false;
                 self.kr.dirty_group_index = None;
                 self.kr.current_sha
             } else if let Some(index) = self.kr.dirty_group_index.take() {
-                let base_kr_offset = self.kr.current_offset;
                 let sha_offset = self.kr.sha_offsets[index];
                 let new_group_sha = self.kr.groups[index]
                     .cached_sha
                     .context("missing cached subtree SHA")?;
                 let delta = make_copy_insert_delta(self.kr.cache.len(), sha_offset, &new_group_sha);
                 self.kr.cache[sha_offset..sha_offset + 20].copy_from_slice(&new_group_sha);
-                let kr_tree_sha = git_hash(PackObjectKind::Tree.git_type_name(), &self.kr.cache);
-                if let Some(base_kr_offset) = base_kr_offset {
-                    self.writer
-                        .write_ofs_delta(base_kr_offset, &delta, kr_tree_sha)?;
-                } else {
-                    self.writer
-                        .write_object(PackObjectKind::Tree, &self.kr.cache)?;
-                }
-                self.kr.current_sha = Some(kr_tree_sha);
-                self.kr.current_offset = Some(self.writer.offset_of(&kr_tree_sha));
-                Some(kr_tree_sha)
+                Some(self.write_kr_tree(Some(&delta))?)
             } else if let Some(kr_tree_sha) = self.kr.current_sha {
                 Some(kr_tree_sha)
             } else {
-                let kr_tree_sha = self
-                    .writer
-                    .write_object(PackObjectKind::Tree, &self.kr.cache)?;
-                self.kr.current_sha = Some(kr_tree_sha);
-                self.kr.current_offset = Some(self.writer.offset_of(&kr_tree_sha));
-                Some(kr_tree_sha)
+                Some(self.write_kr_tree(None)?)
             }
         };
 
@@ -912,9 +848,10 @@ impl BareRepoWriter {
             let delta = make_copy_insert_delta(self.root.cache.len(), sha_offset, &new_sha);
             self.root.cache[sha_offset..sha_offset + 20].copy_from_slice(&new_sha);
             let root_sha = git_hash(PackObjectKind::Tree.git_type_name(), &self.root.cache);
-            if let Some(base_root_offset) = self.root.current_offset {
-                self.writer
-                    .write_ofs_delta(base_root_offset, &delta, root_sha)?;
+            if let Some(base) = self.root.current_object
+                && base.depth < MAX_DELTA_DEPTH
+            {
+                self.writer.write_ofs_delta(base, &delta, root_sha)?;
             } else {
                 self.writer
                     .write_object(PackObjectKind::Tree, &self.root.cache)?;
@@ -928,9 +865,46 @@ impl BareRepoWriter {
         };
 
         self.root.current_sha = Some(root_sha);
-        self.root.current_offset = Some(self.writer.offset_of(&root_sha));
+        self.root.current_object = Some(self.writer.packed(&root_sha));
         self.tree_dirty = false;
         Ok(root_sha)
+    }
+
+    /// Writes the cached `kr/` tree and makes it the current one.
+    ///
+    /// `delta` turns the current tree into the cached one. A full `kr/` tree is large, and each
+    /// commit writes a new one. Thus a chain at its limit does not restart from a full object. It
+    /// continues from the last anchor, and only a chain of anchors at its limit restarts.
+    fn write_kr_tree(&mut self, delta: Option<&[u8]>) -> Result<[u8; 20]> {
+        let tree = &self.kr.cache;
+        let sha = git_hash(PackObjectKind::Tree.git_type_name(), tree);
+        let anchor = self.kr.anchor.as_ref();
+        // An anchor that was already in the pack can be deeper than `KR_ANCHOR_SPAN`.
+        let limit = anchor.map_or(0, |anchor| {
+            MAX_DELTA_DEPTH.min(anchor.object.depth + KR_ANCHOR_SPAN)
+        });
+        if let (Some(delta), Some(base)) = (delta, self.kr.current_object)
+            && base.depth < limit
+        {
+            self.writer.write_ofs_delta(base, delta, sha)?;
+        } else {
+            let delta = anchor
+                .filter(|anchor| anchor.object.depth < KR_ANCHOR_SPAN)
+                .map(|anchor| (anchor.object, create_delta(&anchor.tree, tree)))
+                .filter(|(_, delta)| delta.len() < tree.len() * 3 / 4);
+            if let Some((base, delta)) = delta {
+                self.writer.write_ofs_delta(base, &delta, sha)?;
+            } else {
+                self.writer.write_object(PackObjectKind::Tree, tree)?;
+            }
+            self.kr.anchor = Some(KrAnchor {
+                tree: tree.clone(),
+                object: self.writer.packed(&sha),
+            });
+        }
+        self.kr.current_sha = Some(sha);
+        self.kr.current_object = Some(self.writer.packed(&sha));
+        Ok(sha)
     }
 
     /// Serializes and appends one commit object to the pack stream.
@@ -967,9 +941,44 @@ impl BareRepoWriter {
 }
 
 impl PackWriter {
-    /// Returns the pack byte offset where the given object was written.
-    fn offset_of(&self, sha: &[u8; 20]) -> u64 {
+    /// Returns the position and the real delta depth of an object that is in the pack.
+    ///
+    /// An object that occurs again keeps its first position. Thus a caller must not count the
+    /// depth from its last write.
+    fn packed(&self, sha: &[u8; 20]) -> PackedObject {
         self.seen[sha]
+    }
+
+    /// Serializes one group subtree, writes it, and records it as the next delta base.
+    fn write_group_tree(&mut self, group: &mut Group) -> Result<()> {
+        // The byte layout of one entry is `100644/40000`, filename, NUL, then the child object id.
+        let mut tree = Vec::new();
+        for entry in &group.files {
+            tree.extend_from_slice(if entry.is_tree { b"40000 " } else { b"100644 " });
+            tree.extend_from_slice(&entry.name);
+            tree.push(0);
+            tree.extend_from_slice(&entry.sha);
+        }
+        let sha = git_hash(PackObjectKind::Tree.git_type_name(), &tree);
+        let delta = match (&group.prev_tree_bytes, group.prev_tree_object) {
+            (Some(previous), Some(base)) if base.depth < MAX_DELTA_DEPTH => {
+                Some((base, create_delta(previous, &tree)))
+            }
+            _ => None,
+        };
+        match delta {
+            Some((base, delta)) if delta.len() < tree.len() * 3 / 4 => {
+                self.write_ofs_delta(base, &delta, sha)?;
+            }
+            _ => {
+                self.write_object(PackObjectKind::Tree, &tree)?;
+            }
+        }
+        group.prev_tree_bytes = Some(tree);
+        group.prev_tree_sha = Some(sha);
+        group.prev_tree_object = Some(self.packed(&sha));
+        group.cached_sha = Some(sha);
+        Ok(())
     }
 
     /// Creates a new pack writer that writes directly to the final `.pack` file.
@@ -1004,7 +1013,7 @@ impl PackWriter {
     /// Appends one `OFS_DELTA` object to the pack unless the result id already exists.
     fn write_ofs_delta(
         &mut self,
-        base_offset: u64,
+        base: PackedObject,
         delta: &[u8],
         result_sha: [u8; 20],
     ) -> Result<[u8; 20]> {
@@ -1013,9 +1022,11 @@ impl PackWriter {
         }
 
         let offset = self.bytes_written;
-        self.seen.insert(result_sha, offset);
+        let depth = base.depth + 1;
+        debug_assert!(depth <= MAX_DELTA_DEPTH, "delta chain is too deep: {depth}");
+        self.seen.insert(result_sha, PackedObject { offset, depth });
         let header_bytes = encode_pack_entry_header(PackObjectKind::OfsDelta, delta.len());
-        let ofs_bytes = encode_ofs_delta_offset(offset - base_offset);
+        let ofs_bytes = encode_ofs_delta_offset(offset - base.offset);
         let compressed = compress(delta);
 
         // CRC-32 covers the raw pack entry bytes: header + ofs encoding + compressed delta.
@@ -1051,7 +1062,7 @@ impl PackWriter {
         }
 
         let offset = self.bytes_written;
-        self.seen.insert(sha, offset);
+        self.seen.insert(sha, PackedObject { offset, depth: 0 });
         let header_bytes = encode_pack_entry_header(object_type, size);
 
         // CRC-32 covers the raw pack entry bytes: header + compressed payload.
@@ -1742,6 +1753,142 @@ mod tests {
             "2"
         );
         assert_eq!(git_stdout(&output, ["show", "HEAD:README.md"]), "second\n");
+    }
+
+    /// Reads the delta depths of one object kind in the only pack. Depth 0 is a full object.
+    fn pack_depths(repo: &Path, kind: &str) -> Vec<usize> {
+        let idx = fs::read_dir(repo.join("objects/pack"))
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .find(|path| path.extension().is_some_and(|extension| extension == "idx"))
+            .unwrap();
+        git_stdout(repo, ["verify-pack", "-v", idx.to_str().unwrap()])
+            .lines()
+            .filter_map(|line| {
+                let fields: Vec<_> = line.split_whitespace().collect();
+                (fields.get(1) == Some(&kind))
+                    .then(|| fields.get(5).map_or(0, |depth| depth.parse().unwrap()))
+            })
+            .collect()
+    }
+
+    /// Common text that makes two versions of a body similar enough for a delta.
+    const FILLER: &str = "0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ\n\
+        the quick brown fox jumps over the lazy dog while the five boxing wizards jump quickly\n\
+        pack my box with five dozen liquor jugs and then sphinx of black quartz judge my vow\n";
+
+    /// Writes one history of `(group, file, version)` commits and returns the repository.
+    fn write_history(
+        temp: &TempDir,
+        commits: impl IntoIterator<Item = (usize, usize, usize)>,
+    ) -> PathBuf {
+        let (output, mut writer) = new_writer(temp);
+        for (group, file, version) in commits {
+            let body = format!("group {group} file {file} version {version}\n{FILLER}");
+            let (sha, compressed) = precompute_blob(body.as_bytes());
+            writer
+                .commit_law(
+                    &RepoPathBuf::kr_file(format!("law-{group:02}"), format!("file-{file}.md")),
+                    body.as_bytes(),
+                    sha,
+                    &compressed,
+                    "message",
+                    GitTimestampKst::from_promulgation_date("20240101").unwrap(),
+                )
+                .unwrap();
+        }
+        writer.finish().unwrap();
+        output
+    }
+
+    #[test]
+    fn tree_delta_chains_stay_within_the_limit() {
+        let temp = TempDir::new().unwrap();
+        // The first 60 commits each add a group, so the limit also stops an insertion into `kr/`.
+        // Then each commit writes one new version of one file. The history is long enough to pass
+        // the limit of the root, `kr/` and one group many times.
+        let growth = (0..300).map(|n| (n % 60, n / 60, 0));
+        let updates = (0..1500).map(|n| (if n % 2 == 0 { 0 } else { n % 60 }, n % 5, n + 1));
+        let output = write_history(&temp, growth.chain(updates));
+
+        git_stdout(&output, ["fsck", "--full", "--strict"]);
+        // The id comes from the code before the limit. The limit must not change an object.
+        assert_eq!(
+            git_stdout(&output, ["rev-parse", "main"]).trim(),
+            "43d5b1c4ea5a4f91b226c5c71efde78e6cc4fef6"
+        );
+
+        let depths = pack_depths(&output, "tree");
+        let deepest = depths.iter().copied().max().unwrap();
+        assert!(deepest <= MAX_DELTA_DEPTH, "deepest tree delta: {deepest}");
+        // The limit must not come from trees that are all full objects.
+        let full = depths.iter().filter(|depth| **depth == 0).count();
+        assert!(
+            full * 10 < depths.len(),
+            "{full} of {} trees are full",
+            depths.len()
+        );
+    }
+
+    #[test]
+    fn tree_delta_limit_holds_when_earlier_trees_return() {
+        // A tree that is already in the pack keeps its first offset and depth. The history goes
+        // forward and undoes a few commits in turn. Thus all three tree levels return to earlier
+        // trees at all points of the chain.
+        let temp = TempDir::new().unwrap();
+        let mut commits: Vec<_> = (0..20).map(|n| (n / 5, n % 5, 0)).collect();
+        let mut versions = [0usize; 20];
+        let mut undo = Vec::new();
+        let mut state = 62u32;
+        for n in 1..=4000 {
+            state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            let pick = (state >> 16) as usize;
+            let (slot, version) = match undo.pop() {
+                Some(previous) if pick % 5 < 2 => previous,
+                previous => {
+                    undo.extend(previous);
+                    let slot = pick / 5 % 20;
+                    undo.push((slot, versions[slot]));
+                    (slot, n)
+                }
+            };
+            versions[slot] = version;
+            commits.push((slot / 5, slot % 5, version));
+        }
+        let output = write_history(&temp, commits);
+        git_stdout(&output, ["fsck", "--full", "--strict"]);
+        let depths = pack_depths(&output, "tree");
+        let deepest = depths.iter().copied().max().unwrap();
+        assert!(deepest <= MAX_DELTA_DEPTH, "deepest tree delta: {deepest}");
+    }
+
+    #[test]
+    fn blob_delta_limit_holds_when_a_deep_body_returns() {
+        // The body at a depth of 40 occurs again, in the same file or as the start of another file.
+        for second_group in [0, 1] {
+            let temp = TempDir::new().unwrap();
+            let (output, mut writer) = new_writer(&temp);
+            let first = (0..=40).map(|version| (0, version));
+            let second = (40..=85).map(|version| (second_group, version));
+            for (group, version) in first.chain(second) {
+                let body = format!("version {version}\n{FILLER}");
+                let (sha, compressed) = precompute_blob(body.as_bytes());
+                writer
+                    .commit_law(
+                        &RepoPathBuf::kr_file(format!("law-{group}"), "법률.md"),
+                        body.as_bytes(),
+                        sha,
+                        &compressed,
+                        "message",
+                        GitTimestampKst::from_promulgation_date("20240101").unwrap(),
+                    )
+                    .unwrap();
+            }
+            writer.finish().unwrap();
+            git_stdout(&output, ["fsck", "--full", "--strict"]);
+            let deepest = pack_depths(&output, "blob").into_iter().max().unwrap();
+            assert_eq!(deepest, MAX_DELTA_DEPTH, "second group: {second_group}");
+        }
     }
 
     fn git_stdout<const N: usize>(repo: &Path, args: [&str; N]) -> String {
